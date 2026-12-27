@@ -88,17 +88,19 @@ The final product names are:
 |---|---|---|
 | `linux-cli` | Linux x86_64 CLI | Produced and verified |
 | `windows-cli` | Windows x86_64 CLI | Produced and verified |
-| `windows-gui` | Windows x86_64 GUI | GUI CI product on this branch; not an application release asset |
+| `windows-gui` | Windows x86_64 GUI | CI build and package inspection |
 
 Each CLI artifact contains its executable package (stable bootstrap and versioned CLI payload), the matching `bili-native-source-<target>.tar.gz`, `bili-update-cli-<target>.json`, and `SHA256SUMS` covering exactly those three assets. The source sidecar contains the pinned FFmpeg source, build recipe, and notices; keep it with the binary when redistributing. SDK hashes never enter the product checksum file.
 
-The GUI uses the same versioned layout and full package inspection with its own `gui` identity and descriptor. Build its Windows bootstrap with `--features packaged,gui` and static CRT; packaging rejects a console-subsystem GUI entry. The Windows artifact upload and download both use `windows-gui`. Linux GUI packages remain internal CI handoffs named `gui-internal-x86_64-unknown-linux-gnu`; their inspection does not establish GUI runtime qualification. See [the GUI build and update instructions](gui/README.md). This does not add GUI assets to the release workflow.
+The GUI uses the same versioned layout with its own `gui` identity and update descriptor. Build its Windows bootstrap with `--features packaged,gui` and static CRT; packaging rejects a console-subsystem GUI entry. Linux GUI packages remain internal CI handoffs named `gui-internal-x86_64-unknown-linux-gnu`. See [the GUI build and update instructions](gui/README.md).
+
+The tag release publishes the Linux x86_64 CLI and the Windows x86_64 GUI, not the Windows CLI or Linux GUI. The Windows ZIP is built from the tagged commit and verified on a separate Windows runner. Its matching FFmpeg source archive, GUI update descriptor, and verification receipt join the same checksum file and draft-release readback as the Linux assets. A tag must name a commit already merged to the default branch.
 
 SDK verification still runs in both modes. Only the dylib SDK is needed by downstream smoke jobs, so CI no longer creates or uploads the unused rlib SDK archive. CLI/source bundles and the SDK handoff are staged separately. Native replacements, the synthetic fixture, and verification receipts remain short-lived job handoffs while checks run.
 
 After a successful run, **Archive CI assets** stores every non-product Actions artifact as an opaque ZIP in `ghcr.io/sweeritter/bilibilianimedownloader/ci-artifacts`. It records the source run, revision, and artifact name; resolves the published manifest digest; pulls by that digest; and compares the ZIP SHA-256 before deleting the Actions copy. Product downloads stay in Actions with their existing retention. A failed publication/readback does not delete its input, and failed CI runs keep their inputs for debugging and retries.
 
-The archiver runs trusted code from the default branch with package/action write access. It never checks out the source PR or extracts its ZIPs, and PR checks do not receive these write permissions. **The new archive workflow activates only after this change reaches the default branch.** Until then, PR runs still show their temporary handoffs. Its manual `run_id` input can archive successful runs using the new product names; legacy layouts without a recognized product are rejected rather than deleting their downloads. This does not change the current Linux-only Alpha release policy or publish an application release.
+The archiver runs trusted code from the default branch with package/action write access. It never checks out the source PR or extracts its ZIPs, and PR checks do not receive these write permissions. The workflow activates only after it reaches the default branch. Its manual `run_id` input can archive successful runs using the new product names; legacy layouts without a recognized product are rejected rather than deleting their downloads. Archiving CI assets does not publish an application release.
 
 Archive references and digests appear in that workflow's step summary. Use the exact recorded reference with `oras pull` to retrieve the original Actions ZIP; package read permission may be required. Once handoffs have been archived, rerun the whole successful workflow rather than an individual smoke job that expects the deleted Actions inputs. Failed runs are not cleaned up.
 

@@ -2,63 +2,79 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A Rust CLI for searching and downloading Bilibili videos. It can combine downloaded audio and video into a playable file and save subtitle and danmaku files. `bili_core` is reusable by Rust applications; `bili` is the command-line client.
+BiliDL searches and downloads Bilibili videos. The native desktop app uses GPUI, the headless Rust CLI runs as `bili`, and both use the reusable `bili_core` library.
 
-- [CLI guide and all commands](CLI.md): login, search, quality selection, downloads, recovery, cleanup, configuration and updates.
-- [Native GUI build and update instructions](gui/README.md).
-- [Developer build setup](BUILDING.md).
+For everyday use, start with the [usage guide](USAGE.md). See the [full CLI reference](CLI.md) for all commands and flags.
 
-## Download and status
+## Download and install
 
-Version `2.0.0-alpha.6` is a Linux x86_64 CLI prerelease. Its package and checksums are available on the [version's release page](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases/tag/v2.0.0-alpha.6). Release CI validates packages offline; online checks are separate, explicitly authorized manual acceptance, and access to external services is not guaranteed. Older releases contain the former Python application. Windows packages are not included in this Alpha; macOS is out of scope.
+**Published:** [v2.0.0-alpha.6](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases/tag/v2.0.0-alpha.6) is a Linux x86_64 CLI prerelease. There is no Windows or desktop GUI release asset for this version.
 
-Download the Linux package from that page, verify it using the published checksums, extract it, and keep its `bin/` and `lib/` directories together. Then run `./bin/bili --help` from the extracted package directory.
+**Current source:** This branch includes the native desktop app and builds both GUI and CLI for Windows x86_64. The Windows GUI ZIP and improved download progress were checked locally and have not been published.
 
-## Quick start
+- **Linux CLI:** Download the archive from [Releases](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases) and check its published checksum. Extract the entire archive and leave its directory layout intact. Run `./bin/bili --help` from the package directory.
+- **Windows GUI or CLI:** When a matching ZIP is available from Releases or a trusted build, check its checksum and extract the entire ZIP to a writable directory. Keep `CURRENT` and `versions/` alongside the root `bili.exe`. Open `bili.exe` from the GUI package to launch the window. In the CLI package, open PowerShell and run `.\bili.exe --help`.
 
-Replace `KEYWORD` with a search term and `VIDEO_ID` with an ID from the results (for example, `BV...` or `av` followed by its numeric ID). Search does not start a download automatically. These examples use anonymous access and do not read a saved login:
+## Build from source
 
-```sh
-./bin/bili search "KEYWORD" --type video --page 1 --auth anonymous
-./bin/bili qualities VIDEO_ID --auth anonymous
-./bin/bili download VIDEO_ID --parts all --output "$HOME/Videos/Bilibili" --auth anonymous
-```
+Run the commands below from the repository root. Use `rustup` with the Rust version pinned in `rust-toolchain.toml` and Python 3.11.9 or later. The build script compiles the pinned FFmpeg 8.0.3 shared libraries; installing an `ffmpeg` command is not a substitute. See [BUILDING.md](BUILDING.md) for the full prerequisites and packaging instructions.
 
-`qualities` inspects one part without starting a download; use `--part 3` to inspect its original part number 3. Select a listed Quality ID with `download VIDEO_ID --quality QUALITY_ID`; dimensions and Stream IDs are different values. Use `--parts 1,3-5` to choose download parts. Current source also provides `download VIDEO_ID --list-resolutions` for a multi-part catalog; Alpha 6 does not. Add `--json` for machine-readable output. On Windows source builds, use `.\bili.exe` in PowerShell with the same arguments.
-
-The CLI prints completed file paths. It does not install or launch a video player. Continue with the [full CLI guide](CLI.md), or run `./bin/bili download --help` for a command's options. Source builds also support [video search sorting](CLI.md#search); the published Alpha 6 package does not.
-
-## Checking and installing updates
-
-A CLI **built from current source** supports checking and manually installing compatible updates on Linux and native Windows. The published `2.0.0-alpha.6` package has no `update` subcommand and needs a manual first installation of a compatible package:
+**Linux x86_64 CLI:** Install a C compiler, `make`, NASM, `pkg-config`, and Clang/libclang.
 
 ```sh
-./bin/bili update --check
-./bin/bili update
+export FFMPEG_DIR="$PWD/target/native/x86_64-unknown-linux-gnu"
+python3 scripts/build_ffmpeg.py --target x86_64-unknown-linux-gnu
+cargo build -p core-cli --release --locked --target x86_64-unknown-linux-gnu
+LD_LIBRARY_PATH="$FFMPEG_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  ./target/x86_64-unknown-linux-gnu/release/bili --help
 ```
 
-Stable releases are the default. Add `--pre-release` to consider prereleases for that command only; `--pre-release=false` forces stable. Checks use a fixed HTTPS catalog and require a matching product/platform package. Installation validates a separate new version before selecting it and retains the old one. The CLI installs only when you explicitly run `update`. See [updates and compatibility](CLI.md#updates) for package layout, Windows invocation, persistent preferences and automatic-check behavior.
+**Windows x86_64 GUI and CLI:** Use a Visual Studio 2022 x64 Developer PowerShell with MSVC and the Windows SDK. Install Clang/libclang and put MSYS2 Bash, `make`, NASM, and `diffutils` on `PATH` after the MSVC tools. The GUI needs the SDK's x64 `fxc.exe`. If it is not on `PATH`, set `GPUI_FXC_PATH` to its full path. For localized Visual Studio installs, see [BUILDING.md](BUILDING.md#windows-x86_64).
 
-## Login and privacy
+```powershell
+rustup target add x86_64-pc-windows-msvc
+$env:FFMPEG_DIR = "$PWD\target\native\x86_64-pc-windows-msvc"
+python scripts/build_ffmpeg.py --target x86_64-pc-windows-msvc
+cargo build -p core-cli -p gui --release --locked --target x86_64-pc-windows-msvc
+$env:Path = "$env:FFMPEG_DIR\bin;$env:Path"
+.\target\x86_64-pc-windows-msvc\release\bili.exe --help
+```
 
-To stay logged in across commands, explicitly remember the account once:
+For a distributable desktop ZIP, see the [GUI packaging instructions](gui/README.md#native-windows-build-and-packaging).
+
+## Use BiliDL with Codex CLI or Claude Code
+
+Install the assistant you want to use. These commands come from the [OpenAI Codex CLI guide](https://learn.chatgpt.com/docs/codex/cli) and the [Anthropic Claude Code quickstart](https://code.claude.com/docs/en/quickstart).
+
+On Linux:
 
 ```sh
-./bin/bili login qr --remember
-./bin/bili download VIDEO_ID --parts 1
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
+curl -fsSL https://claude.ai/install.sh | bash
 ```
 
-Later commands use the saved account automatically through the default `--auth auto`; you do not need to log in again or repeat `--auth stored`. For a login used only by one download, use `download VIDEO_ID --auth qr` instead. A standalone `login qr` without `--remember` validates the login but does not make it available to the next process.
+In Windows PowerShell:
 
-Secure OS storage is preferred; if unavailable, a warning explains possible plaintext fallback. The [login guide](CLI.md#login) covers disabling that fallback, Cookie input, status and logout. Never put Cookies in command text or save test-only credentials.
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
+irm https://claude.ai/install.ps1 | iex
+```
 
-Only download content you are authorized to save. The application does not bypass login, entitlements, regional restrictions, or DRM. If the website asks for additional verification, stop; the CLI reports an error.
+Open a new terminal, start `codex` or `claude`, and follow its sign-in prompts. Give the assistant the path to the **CLI** package entry and let it run the command in the terminal. For example, ask it to run the following anonymous search, summarize the results, and stop without downloading:
 
-## Limits and build
+```sh
+./bin/bili search "KEYWORD" --type video --json --auth anonymous
+```
 
-Current source includes a native desktop GUI and video search sorting; the published Alpha still targets Linux x86_64 CLI, without Windows or GUI release assets. Aria2, verification WebView and corrupted-segment repair are not included. Stability, performance, and abnormal-exit recovery have not been fully qualified. FFmpeg is supplied as replaceable shared libraries; no FFmpeg executable or player is shipped or launched. The application is under the [MIT License with Commons Clause](LICENSE); FFmpeg and other third-party components have separate terms in the package notices.
+Replace `KEYWORD` with your search term. In Windows PowerShell, use `.\bili.exe` from the CLI package instead. With `--json`, parse stdout one JSON record per line; keep stderr separate and check the process exit code before treating the request as successful.
 
-See [BUILDING.md](BUILDING.md) for developer build requirements and commands.
+### MCP
+
+BiliDL has no built-in MCP endpoint. Do not use `mcp add` to register the `bili` executable; run it directly in the terminal. OMP and noVNC are external tools for testing the desktop UI, not part of BiliDL.
+
+Never put Bilibili cookies, tokens, or other download credentials in assistant prompts. Only download content you are authorized to save. If Bilibili asks for additional verification, stop.
+
+BiliDL uses the [MIT License with Commons Clause](LICENSE). FFmpeg and other dependencies have separate terms in the package notices.
 
 ## Community
 

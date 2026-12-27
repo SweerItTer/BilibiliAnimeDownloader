@@ -6,9 +6,9 @@
 
 - Restructure the native GUI around browsing, content details and one shared single/bulk download dialog. Add strict per-part quality checks, batch directories and rate limits, retained admission receipts, grouped three-state history, media information, Windows file location and ownership-verified recycling.
 - Add saved Light, Dark and System GUI appearance with neutral surfaces, readable status colors and restrained corners. Keep the accent color, background brightness and image opacity independent.
-- Add shared credential profiles with explicit remembering, isolated job identities and CLI profile selection; support video channels, source pagination metadata and dynamic genre browsing. Open supported Windows verification challenges only on request and keep verification tokens out of persistent storage.
+- Add shared credential profiles with opt-in remembering and per-job account selection. Keep QR sign-in native. When Bilibili requires third-party verification, explain the stop without opening a browser.
 - Add shared video search sorting to Core, CLI and GUI: relevance, views, newest, danmaku, favorites and comments. Preserve server pagination and reject unsupported category/order combinations before authentication or network requests.
-- Add the native GUI, including search, queues, session login and appearance settings. GUI updating now uses the shared static catalog, GUI identity, headless native validation and core installation transaction.
+- Replace the desktop shell with native GPUI and a sea-blue default. Add window-local Tab, Shift+Tab, H, U and `/` shortcuts without intercepting text entry or dialogs. Keep GUI update checks separate from CLI packages and headless validation.
 - Add `download --list-resolutions` and readable `qualities` output: one table per part retains descriptions, dimensions, frame rate and codecs, with separate login/VIP requirements and returned-address evidence. Queries create no download jobs and keep machine-readable JSON output.
 - Add a shared update protocol in `bili_core` and the `bili update [--check] [--pre-release[=true|false]]` command on top of it: per-product release descriptors, SemVer-precedence selection across stable and pre-release channels, verified archive download, a versioned install layout with an atomic `CURRENT` pointer, and a throttled reminder that announces each available version at most once per channel.
 - Discover updates through one bounded static HTTPS catalog shared by CLI, GUI and TUI; retain product/target isolation and stable/pre-release SemVer precedence without client Releases API calls or API keys.
@@ -31,7 +31,8 @@
 - Move GUI search beside the category tabs, increase text input padding, round filter surfaces and selected sort buttons, and center the empty search prompt. Add an explicit anonymous live launch with private storage and no response replay.
 
 - Keep search, browsing and detail requests visibly pending until they finish or are cancelled. Disable paging and bulk-selection controls during pending work, and retain actionable retry errors until dismissal or retry. Give foreground operations priority over bounded cover requests, retry transient API GET failures within configured limits, and retain safe failure stages and HTTP status codes.
-- Preserve the total validated bytes across video and audio when resuming a download, including retained data in later resources. Continue to reflect real resets when checkpoints are invalid or the server replaces a partial response with a full response.
+- Preserve validated video and audio bytes after pause or a dropped connection. Show actual downloaded and total bytes when the total is known, and distinguish transferring, remuxing, verifying and saving.
+- Recheck a completed file's size and SHA-256 when opening Media Information. Report files that are missing or no longer match the saved result.
 - Fill the detail page with a responsive full-width episode grid and a compact single-part download action. Wrap download-dialog episode choices across its available width. Preserve original part selection when reopening details or deliberately preparing a removed task again.
 - Keep whole-video and explicit-part detail drafts separate, so opening `?p=2` after the whole video retains the requested original part through configuration and admission.
 - Distinguish provider quality names from video pixel dimensions in download preparation and history; retain widescreen source dimensions without resizing or silently selecting a lower quality.
@@ -60,7 +61,7 @@
 
 ### 📝 Documentation
 
-- Add complete English and Chinese CLI guides covering commands, options, login reuse, quality/part selection, downloads, recovery, cleanup, configuration, JSON and updates. Keep README quick starts compatible with the published Alpha 6 and distinguish newer source-only features.
+- Document installation, local builds, CLI use from Codex and Claude Code, and the absence of a built-in MCP server. Link to separate English and Chinese user guides.
 - Add community conduct, contribution, security and accessibility guidance, plus issue forms and a pull request template.
 - Document the shared CLI update protocol, Windows path handling and reproducible offline package acceptance; retain historical Linux/Windows results and the GUI's implemented product isolation and headless validation contract.
 
@@ -69,8 +70,8 @@
 - Limit GUI Tokio features to required runtime operations so full Windows workspace builds keep the core Rust dylib within MSVC's import-library object limit.
 - Package the GUI with the shared versioned layout, a product-specific descriptor and a static GUI-subsystem bootstrap. Inspect the actual PE subsystem, GUI system dependencies and full source/license/native closure; preserve long Windows font/license paths during staging and cleanup.
 - Fingerprint native compiler version output as bytes so localized MSVC diagnostics do not fail the FFmpeg source build when their encoding differs from Python's locale.
-- Narrow Tokio features while keeping `rt-multi-thread` enabled for the `bili_core` SDK consumer; move only test-only `net` to dev-dependencies. Remove unused GUI `image` and Tokio dependencies while retaining JPEG, PNG, WebP, GIF, and eframe backends. This removes 21 lockfile packages with no dependency upgrades.
-- Stage Linux and Windows CLI downloads with their matching FFmpeg source and product-only checksums; keep GUI release publication unchanged.
+- Remove WebView2 and its license payload from the Windows GUI. Check that the Windows archive has no bundled browser runtime.
+- Stage Linux and Windows CLI builds with their matching FFmpeg source and product-only checksums.
 - Emit a `bili-update-cli-<target>.json` descriptor beside each CLI package, check it against the packaged CLI's own `--json doctor` identity, and cover it in the product checksums.
 
 ### 👷 CI/CD
@@ -80,7 +81,8 @@
 - Fix the truncated Linux build-container digest so the matrix job can pull the published CI image.
 - Retry the pinned FFmpeg source download on transient connection failures; the SHA-256 pin still rejects any bad bytes.
 - Archive successful CI runs' non-product handoffs in GHCR with digest-pinned readback before deleting Actions copies. Use a trusted default-branch workflow; preserve failed-run inputs and both SDK verification modes without uploading the unused rlib SDK archive.
-- Rebuild and deploy the complete static update catalog after qualified release publication, with an index-only manual entry in the same workflow; preserve ordinary tag/main release gates and the six-asset release bundle.
+- Publish the Windows x86_64 GUI ZIP with the Linux CLI from the same tag workflow. Both packages require independent verification before publication.
+- Rebuild and deploy the static update catalog after publication. Manual runs can refresh the catalog without building or publishing a release.
 
 
 ### ✅ Tests
