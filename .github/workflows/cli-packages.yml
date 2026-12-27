@@ -121,10 +121,6 @@ jobs:
       run:
         shell: ${{ matrix.os == 'ubuntu-22.04' && 'bash' || 'pwsh' }}
     steps:
-      - uses: actions/setup-python@v5
-        if: runner.os == 'Windows'
-        with:
-          python-version: '3.13'
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         if: needs.scope.outputs.run_cli == 'true'
@@ -150,51 +146,9 @@ jobs:
         run: |
           $env:BILI_MEDIA_FIXTURES = Join-Path $env:GITHUB_WORKSPACE "target/media-fixtures"
           Add-Content -Path $env:GITHUB_ENV -Value "BILI_MEDIA_FIXTURES=$env:BILI_MEDIA_FIXTURES"
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - name: Set up Windows native build tools
         if: runner.os == 'Windows'
-        with:
-          targets: ${{ matrix.target }}
-          components: rustfmt, clippy
-      - name: Initialize MSVC toolchain
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-          vsversion: '2022'
-      - name: Verify licensed VS2022 Enterprise toolchain
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
-          $enterprise = & $vswhere -products Microsoft.VisualStudio.Product.Enterprise -latest -property installationPath
-          if ($LASTEXITCODE -ne 0 -or !$enterprise) { throw "GitHub-hosted VS2022 Enterprise installation is required" }
-          $version = [version](& $vswhere -products Microsoft.VisualStudio.Product.Enterprise -latest -property installationVersion)
-          if ($version.Major -ne 17) { throw "Expected Visual Studio 2022 (major 17), found $version" }
-          $enterprise = (Resolve-Path $enterprise).Path
-          $toolset = (Resolve-Path $env:VCToolsInstallDir).Path
-          if (!$toolset.StartsWith($enterprise + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw "Active MSVC toolset is outside the selected Enterprise installation" }
-          Write-Host "Visual Studio Enterprise $version, MSVC toolset $env:VCToolsVersion, Windows SDK $env:WindowsSDKVersion"
-      - name: Install MSYS2 configure tools
-        if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@v2
-        id: msys2
-        with:
-          msystem: MSYS
-          update: true
-          install: make nasm diffutils
-      - name: Prepare native MSYS2 and MSVC tools
-        if: runner.os == 'Windows'
-        env:
-          MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
-        shell: pwsh
-        run: |
-          $msysBin = Join-Path $env:MSYS2_LOCATION "usr\bin"
-          $msvcBin = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64"
-          if (!(Test-Path (Join-Path $msysBin "bash.exe")) -or !(Test-Path (Join-Path $msvcBin "link.exe"))) { throw "MSYS2 bash or active MSVC x64 linker is missing" }
-          $python = (Get-Command python.exe).Source
-          $env:PATH = "$msvcBin;$msysBin;$env:PATH"
-          Add-Content -Path $env:GITHUB_ENV -Value "PATH=$env:PATH"
-          Add-Content -Path $env:GITHUB_ENV -Value "BILI_NATIVE_PYTHON=$python"
+        uses: ./.github/actions/windows-native
       - name: Cache pinned native source and libraries
         uses: actions/cache@v4
         with:
@@ -471,7 +425,9 @@ jobs:
         run: |
           Set-Location gui
           Get-Content SHA256SUMS | ForEach-Object { $parts = $_ -split '  ', 2; if ((Get-FileHash $parts[1] -Algorithm SHA256).Hash.ToLower() -ne $parts[0]) { throw "Checksum mismatch: $($parts[1])" } }
+          $PSNativeCommandUseErrorActionPreference = $false
           python "$env:GITHUB_WORKSPACE/scripts/verify_package.py" "bili-gui-${{ matrix.target }}-release.zip" --product gui --native-source "bili-native-source-${{ matrix.target }}.tar.gz" --target "${{ matrix.target }}" --report gui-report.json
+          exit $LASTEXITCODE
       - name: Upload GUI verification evidence
         if: always()
         uses: actions/upload-artifact@v4

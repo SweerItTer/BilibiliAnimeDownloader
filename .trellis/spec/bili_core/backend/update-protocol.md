@@ -114,7 +114,7 @@ Each `descriptors` element is the existing descriptor object above, not another 
 The existing release workflow publishes qualified archives and descriptor assets first, then rebuilds and deploys this complete catalog through Actions-based GitHub Pages. Its approved manual entry rebuilds/deploys the catalog only: it must not build or publish an application release or bypass the tag/main release gates. Only the CI publisher uses the Releases API and its existing `GITHUB_TOKEN`; users need no token.
 The publisher excludes drafts, noncanonical tags and tags whose prerelease flag disagrees with SemVer; it validates descriptor schema, identity, tag version, archive name, format, digest and advertised archive size. Invalid present descriptors fail publication rather than silently disappearing.
 
-Keep stable and pre-release history together. A later publication of an older tag must not overwrite a newer channel pointer; Rust selects by SemVer precedence rather than publication order. Do not add the index to the six-asset release bundle or change the installer/layout protocol. Serialize publication so overlapping releases cannot deploy an older catalog last.
+Keep stable and pre-release history together. A later publication of an older tag must not overwrite a newer channel pointer; Rust selects by SemVer precedence rather than publication order. Publish the index via Pages, not as an application release asset, without changing the installer/layout protocol. Serialize publication so overlapping releases cannot deploy an older catalog last.
 
 ### Selection
 

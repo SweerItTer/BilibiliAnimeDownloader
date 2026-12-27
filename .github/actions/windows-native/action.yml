@@ -1,0 +1,52 @@
+name: Set up Windows native build tools
+description: Initialize the pinned x64 MSVC, Python, Rust, and MSYS2 build tools.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.13'
+    - uses: dtolnay/rust-toolchain@1.98.1
+      with:
+        targets: x86_64-pc-windows-msvc
+        components: rustfmt, clippy
+    - name: Initialize MSVC toolchain
+      uses: ilammy/msvc-dev-cmd@v1
+      with:
+        arch: x64
+        vsversion: '2022'
+    - name: Verify licensed VS2022 Enterprise toolchain
+      shell: pwsh
+      run: |
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+        $enterprise = & $vswhere -products Microsoft.VisualStudio.Product.Enterprise -latest -property installationPath
+        if ($LASTEXITCODE -ne 0 -or !$enterprise) { throw "GitHub-hosted VS2022 Enterprise installation is required" }
+        $version = [version](& $vswhere -products Microsoft.VisualStudio.Product.Enterprise -latest -property installationVersion)
+        if ($version.Major -ne 17) { throw "Expected Visual Studio 2022 (major 17), found $version" }
+        $enterprise = (Resolve-Path $enterprise).Path
+        $toolset = (Resolve-Path $env:VCToolsInstallDir).Path
+        if (!$toolset.StartsWith($enterprise + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw "Active MSVC toolset is outside the selected Enterprise installation" }
+        Write-Host "Visual Studio Enterprise $version, MSVC toolset $env:VCToolsVersion, Windows SDK $env:WindowsSDKVersion"
+    - name: Install MSYS2 configure tools
+      uses: msys2/setup-msys2@v2
+      id: msys2
+      with:
+        msystem: MSYS
+        update: true
+        install: make nasm diffutils
+    - name: Prepare native MSYS2, MSVC, and Windows SDK tools
+      env:
+        MSYS2_LOCATION: ${{ steps.msys2.outputs.msys2-location }}
+      shell: pwsh
+      run: |
+        $msysBin = Join-Path $env:MSYS2_LOCATION "usr\bin"
+        $msvcBin = Join-Path $env:VCToolsInstallDir "bin\Hostx64\x64"
+        if (!(Test-Path (Join-Path $msysBin "bash.exe")) -or !(Test-Path (Join-Path $msvcBin "link.exe"))) { throw "MSYS2 bash or active MSVC x64 linker is missing" }
+        if (!$env:WindowsSdkVerBinPath) { throw "The MSVC toolchain did not set WindowsSdkVerBinPath for the active Windows SDK" }
+        $fxc = Join-Path $env:WindowsSdkVerBinPath "x64\fxc.exe"
+        if (!(Test-Path -LiteralPath $fxc -PathType Leaf)) { throw "The active Windows SDK is missing the x64 shader compiler: $fxc" }
+        $python = (Get-Command python.exe).Source
+        $env:PATH = "$msvcBin;$msysBin;$env:PATH"
+        Add-Content -Path $env:GITHUB_ENV -Value "PATH=$env:PATH"
+        Add-Content -Path $env:GITHUB_ENV -Value "BILI_NATIVE_PYTHON=$python"
+        Add-Content -Path $env:GITHUB_ENV -Value "GPUI_FXC_PATH=$fxc"
