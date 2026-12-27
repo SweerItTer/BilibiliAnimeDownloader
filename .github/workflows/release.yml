@@ -357,9 +357,119 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-windows-gui-candidate:
+    name: Build tagged Windows GUI release candidate
+    needs: build-candidate
+    runs-on: windows-2022
+    timeout-minutes: 75
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Windows native build tools
+        uses: ./.github/actions/windows-native
+
+      - name: Build pinned FFmpeg libraries
+        shell: pwsh
+        run: |
+          $prefix = Join-Path $env:GITHUB_WORKSPACE 'target/native/x86_64-pc-windows-msvc'
+          & $env:BILI_NATIVE_PYTHON scripts/build_ffmpeg.py --target x86_64-pc-windows-msvc --prefix "$prefix" --source-cache target/native/sources
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_ENV -Value "FFMPEG_DIR=$prefix"
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $prefix 'bin')
+
+      - name: Build GUI and GUI installation bootstrap
+        shell: pwsh
+        run: |
+          cargo build -p gui --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo rustc -p core-bootstrap --bin bili-bootstrap --features packaged,gui --release --locked --target x86_64-pc-windows-msvc -- -C target-feature=+crt-static
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package runtime-only GUI candidate
+        shell: pwsh
+        run: |
+          & $env:BILI_NATIVE_PYTHON scripts/package.py --product gui --target x86_64-pc-windows-msvc --profile release --native-prefix "$env:FFMPEG_DIR" --runtime-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload fixed-name GUI candidate artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-gui-candidate
+          path: |
+            target/packages/x86_64-pc-windows-msvc/gui/bili-gui-x86_64-pc-windows-msvc-release.zip
+            target/packages/x86_64-pc-windows-msvc/gui/bili-native-source-x86_64-pc-windows-msvc.tar.gz
+            target/packages/x86_64-pc-windows-msvc/gui/bili-update-gui-x86_64-pc-windows-msvc.json
+            target/packages/x86_64-pc-windows-msvc/gui/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 14
+
+  verify-windows-gui-candidate:
+    name: Verify GUI candidate on independent Windows VM
+    needs: build-windows-gui-candidate
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - name: Checkout verifier source at tagged commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Initialize MSVC inspection tools
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+          vsversion: '2022'
+
+      - name: Download GUI candidate artifact from this run
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows-gui-candidate
+          path: target/release-windows-gui
+
+      - name: Verify GUI checksums and run isolated headless diagnostics
+        shell: pwsh
+        working-directory: target/release-windows-gui
+        run: |
+          $target = 'x86_64-pc-windows-msvc'
+          $package = "bili-gui-$target-release.zip"
+          $native = "bili-native-source-$target.tar.gz"
+          $checksums = foreach ($file in @($package, $native, "bili-update-gui-$target.json")) {
+            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $file"
+          }
+          $actual = Get-Content -LiteralPath SHA256SUMS | Sort-Object -CaseSensitive
+          if (($actual -join "`n") -cne (($checksums | Sort-Object -CaseSensitive) -join "`n")) {
+            throw 'GUI candidate checksums do not match the exact package, native source, and descriptor'
+          }
+          python "$env:GITHUB_WORKSPACE/scripts/verify_package.py" $package --product gui --native-source $native --target $target --report verification.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Rename-Item -LiteralPath verification.json -NewName verification-windows-gui.json
+
+      - name: Upload qualified Windows GUI assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-gui-public
+          path: |
+            target/release-windows-gui/bili-gui-x86_64-pc-windows-msvc-release.zip
+            target/release-windows-gui/bili-native-source-x86_64-pc-windows-msvc.tar.gz
+            target/release-windows-gui/bili-update-gui-x86_64-pc-windows-msvc.json
+            target/release-windows-gui/verification-windows-gui.json
+          if-no-files-found: error
+          retention-days: 14
+
   publish-release:
     name: Publish verified release
-    needs: [build-candidate, verify-candidate]
+    needs: [build-candidate, verify-candidate, verify-windows-gui-candidate]
     runs-on: ubuntu-22.04
     timeout-minutes: 20
     permissions:
@@ -380,13 +490,19 @@ jobs:
         with:
           python-version: '3.13'
 
-      - name: Download qualified public bundle from this run
+      - name: Download qualified Linux bundle from this run
         uses: actions/download-artifact@v4
         with:
           name: release-linux-public
           path: target
 
-      - name: Verify and extract public assets
+      - name: Download qualified Windows GUI assets from this run
+        uses: actions/download-artifact@v4
+        with:
+          name: release-windows-gui-public
+          path: target/release-windows-gui
+
+      - name: Verify and merge qualified public assets
         shell: bash
         run: |
           set -euo pipefail
@@ -396,20 +512,79 @@ jobs:
           (cd target/release-publish && sha256sum -c --strict SHA256SUMS)
           python3 - <<'PY'
           import os
+          import json
+          import sys
           from pathlib import Path
           import tomllib
+          from zipfile import ZipFile
+
+          sys.path.insert(0, "scripts")
+          from package_metadata import current_id, descriptor_name, load_descriptor, sha256, validate_marker
+
           version = tomllib.loads(Path("core-cli/Cargo.toml").read_text())["package"]["version"]
           if os.environ["TAG"] != "v" + version:
               raise SystemExit("release tag differs from checked-out CLI version")
-          names = {
+          if tomllib.loads(Path("gui/Cargo.toml").read_text())["package"]["version"] != version:
+              raise SystemExit("tagged CLI and GUI versions differ")
+
+          def require_files(directory, names):
+              if ({p.name for p in directory.iterdir()} != names
+                      or not all((directory / n).is_file() and not (directory / n).is_symlink() for n in names)):
+                  raise SystemExit(f"{directory} does not contain the exact release allowlist")
+
+          linux_names = {
               "bili-x86_64-unknown-linux-gnu-release.tar.gz",
               "bili-native-source-x86_64-unknown-linux-gnu.tar.gz",
               "bili-update-cli-x86_64-unknown-linux-gnu.json",
               "CHANGELOG.md", "verification.json", "SHA256SUMS",
           }
           root = Path("target/release-publish")
-          if {p.name for p in root.iterdir()} != names or not all((root / n).is_file() for n in names):
-              raise SystemExit("qualified bundle does not contain the exact six-file release allowlist")
+          require_files(root, linux_names)
+          sums_path = root / "SHA256SUMS"
+          linux_sums = sums_path.read_text(encoding="ascii").splitlines()
+          if sorted(line.partition("  ")[2] for line in linux_sums) != sorted(linux_names - {"SHA256SUMS"}):
+              raise SystemExit("Linux checksums do not cover the exact release allowlist")
+
+          target = "x86_64-pc-windows-msvc"
+          windows = Path("target/release-windows-gui")
+          package = windows / f"bili-gui-{target}-release.zip"
+          native = windows / f"bili-native-source-{target}.tar.gz"
+          descriptor_path = windows / descriptor_name(target, "gui")
+          receipt = windows / "verification-windows-gui.json"
+          require_files(windows, {p.name for p in (package, native, descriptor_path, receipt)})
+
+          report = json.loads(receipt.read_text(encoding="utf-8"))
+          if (report.get("schema_version") != 1 or report.get("target") != target
+                  or report.get("product") != "gui" or report.get("version") != version
+                  or report.get("status") != "passed" or report.get("package_validation") != "passed"
+                  or report.get("bootstrap_subsystem") != 2
+                  or report.get("public_media_input_provided") is not False
+                  or any(key not in report or report[key] is not None
+                         for key in ("authentication", "public_media_id", "public_media_profile", "media_path"))):
+              raise SystemExit("Windows GUI receipt does not satisfy the offline release gate")
+          descriptor = load_descriptor(descriptor_path, target, version, package, "gui")
+          digests = {package.name: descriptor["archive"]["sha256"],
+                     native.name: sha256(native), descriptor_path.name: sha256(descriptor_path)}
+          if (report.get("package_sha256") != digests[package.name]
+                  or report.get("native_source_sha256") != digests[native.name]
+                  or report.get("descriptor_sha256") != digests[descriptor_path.name]):
+              raise SystemExit("Windows GUI receipt hashes do not match qualified assets")
+
+          prefix = package.stem + "/"
+          with ZipFile(package) as archive:
+              validate_marker(json.loads(archive.read(prefix + ".bili-install.json")), target, "gui")
+              payload_id = current_id(archive.read(prefix + "CURRENT"))
+              build = json.loads(archive.read(prefix + f"versions/{payload_id}/BUILD_INFO.json"))
+          if (build.get("product") != "gui" or build.get("app_version") != version
+                  or build.get("target") != target or build.get("profile") != "release"
+                  or build.get("cargo_lock_sha256") != sha256(Path("Cargo.lock"))):
+              raise SystemExit("Windows GUI build tuple does not match the tagged source")
+
+          digests[receipt.name] = sha256(receipt)
+          for name in sorted(digests):
+              (windows / name).rename(root / name)
+              linux_sums.append(f"{digests[name]}  {name}")
+          sums_path.write_text("\n".join(linux_sums) + "\n", encoding="ascii")
           PY
 
       - name: Create draft release, upload, read back, and publish
@@ -447,8 +622,12 @@ jobs:
             "$ASSET_DIR/bili-x86_64-unknown-linux-gnu-release.tar.gz"
             "$ASSET_DIR/bili-native-source-x86_64-unknown-linux-gnu.tar.gz"
             "$ASSET_DIR/bili-update-cli-x86_64-unknown-linux-gnu.json"
+            "$ASSET_DIR/bili-gui-x86_64-pc-windows-msvc-release.zip"
+            "$ASSET_DIR/bili-native-source-x86_64-pc-windows-msvc.tar.gz"
+            "$ASSET_DIR/bili-update-gui-x86_64-pc-windows-msvc.json"
             "$ASSET_DIR/CHANGELOG.md"
             "$ASSET_DIR/verification.json"
+            "$ASSET_DIR/verification-windows-gui.json"
             "$ASSET_DIR/SHA256SUMS"
           )
           for file in "${files[@]}"; do [[ -f "$file" ]] || { echo "missing release asset: $file" >&2; exit 1; }; done
@@ -459,7 +638,7 @@ jobs:
           [[ "$actual" == "$expected" ]] || { echo "release asset names differ from allowlist" >&2; exit 1; }
           readback=$(mktemp -d "$RUNNER_TEMP/release-readback.XXXXXX")
           gh release download "$TAG" --repo "$REPO_SLUG" --dir "$readback"
-          [[ $(find "$readback" -maxdepth 1 -type f | wc -l) -eq 6 ]] || { echo "downloaded asset count differs from allowlist" >&2; exit 1; }
+          [[ $(find "$readback" -maxdepth 1 -type f | wc -l) -eq ${#files[@]} ]] || { echo "downloaded asset count differs from allowlist" >&2; exit 1; }
           cmp "$ASSET_DIR/SHA256SUMS" "$readback/SHA256SUMS"
           (cd "$readback" && sha256sum -c --strict SHA256SUMS)
           draft=$(gh release view "$TAG" --repo "$REPO_SLUG" --json isDraft -q '.isDraft')

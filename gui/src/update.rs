@@ -149,6 +149,10 @@ impl UpdateState {
     pub fn status(&self) -> &Status {
         &self.status
     }
+
+    pub fn can_check(&self) -> bool {
+        self.commands.is_some()
+    }
     pub fn should_notify(&self) -> bool {
         self.notify
     }

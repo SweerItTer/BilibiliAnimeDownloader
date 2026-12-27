@@ -29,7 +29,16 @@ from package_metadata import (
 
 ROOT = Path(__file__).resolve().parents[1]
 SYSTEM_LINUX = re.compile(r"^(?:libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libutil\.so\.1|libresolv\.so\.2|ld-linux-x86-64\.so\.2)$")
-FORBIDDEN_NAMES = {"ffmpeg", "ffmpeg.exe", "ffprobe", "ffprobe.exe", "aria2c", "mpv", "vlc", "mplayer"}
+# GPUI's XCB/XKB imports and their transitive Ubuntu 22.04 dependencies.
+LINUX_GUI_SYSTEM = {
+    "libxcb.so.1", "libxkbcommon.so.0", "libxkbcommon-x11.so.0", "libxcb-xkb.so.1",
+    "libXau.so.6", "libXdmcp.so.6", "libbsd.so.0", "libmd.so.0",
+}
+FORBIDDEN_NAMES = {
+    "ffmpeg", "ffmpeg.exe", "ffprobe", "ffprobe.exe", "aria2c", "mpv", "vlc", "mplayer",
+    "webview2loader.dll", "msedge.dll", "msedge_elf.dll", "embeddedbrowserwebview.dll",
+    "chrome.dll", "chrome_elf.dll", "libcef.dll",
+}
 WINDOWS_SYSTEM = {
     "kernel32.dll", "kernelbase.dll", "user32.dll", "advapi32.dll", "bcrypt.dll", "bcryptprimitives.dll",
     "crypt32.dll", "ntdll.dll", "ws2_32.dll", "shell32.dll", "ole32.dll", "oleaut32.dll", "secur32.dll",
@@ -37,7 +46,10 @@ WINDOWS_SYSTEM = {
     "ucrtbase.dll", "shlwapi.dll", "combase.dll", "imm32.dll", "wintrust.dll", "psapi.dll", "userenv.dll",
     "profapi.dll", "cfgmgr32.dll", "rpcrt4.dll", "winhttp.dll", "dnsapi.dll",
 }
-WINDOWS_GUI_SYSTEM = {"dwmapi.dll", "opengl32.dll", "uiautomationcore.dll", "uxtheme.dll"}
+WINDOWS_GUI_SYSTEM = {
+    "comctl32.dll", "d3d11.dll", "dcomp.dll", "dwmapi.dll", "dwrite.dll",
+    "dxgi.dll", "icuuc.dll", "opengl32.dll", "uiautomationcore.dll", "uxtheme.dll",
+}
 
 
 def has_forbidden_native_options(text):
@@ -159,6 +171,22 @@ def check_checksums(root):
     for rel, (member, digest) in expected.items():
         if sha256(root.joinpath(*member.parts)) != digest:
             raise ValueError(f"checksum mismatch: {rel}")
+
+
+def validate_package_files(root, binary, bootstrap):
+    files = [path for path in root.rglob("*") if path.is_file()]
+    bad = [path for path in files if path.name.lower() in FORBIDDEN_NAMES or
+           (path.suffix.lower() == ".exe" and path.name.lower() != "bili.exe") or
+           path.suffix.lower() in (".pdb", ".ilk", ".exp")]
+    if bad:
+        raise ValueError(f"forbidden executable, browser runtime or debug artifact in package: {bad}")
+    for path in files:
+        with path.open("rb") as stream:
+            magic = stream.read(4)
+        if magic == bytes.fromhex("7f454c46") and path not in (binary, bootstrap) and ".so" not in path.name:
+            raise ValueError(f"unexpected ELF executable or non-library in package: {path}")
+        if magic[:2] == b"MZ" and path.name.lower() != "bili.exe" and path.suffix.lower() != ".dll":
+            raise ValueError(f"unexpected Windows executable in package: {path}")
 
 
 def validate_dependency_licenses(root, target, package="core-cli"):
@@ -334,7 +362,7 @@ def run(command, env, cwd, *, encoding=None, deadline=None):
     return result.stdout + result.stderr
 
 
-def inspect_linux(root, env, executable="bin/bili"):
+def inspect_linux(root, env, executable="bin/bili", *, product="cli"):
     app = root / executable
     dynamic = run(["readelf", "-d", str(app)], env, root)
     if "$ORIGIN/../lib" not in dynamic:
@@ -349,6 +377,7 @@ def inspect_linux(root, env, executable="bin/bili"):
     for file in files:
         if file.is_symlink():
             continue
+        gui_payload = product == "gui" and file == app
         ldd = run(["ldd", str(file)], env, root)
         if "not found" in ldd:
             raise ValueError(f"unresolved runtime dependency in {file.name}: {ldd}")
@@ -360,7 +389,7 @@ def inspect_linux(root, env, executable="bin/bili"):
             if name in package_libs:
                 if not Path(resolved).resolve().is_relative_to((root / "lib").resolve()):
                     raise ValueError(f"{name} resolved outside package: {resolved}")
-            elif not SYSTEM_LINUX.fullmatch(name):
+            elif not SYSTEM_LINUX.fullmatch(name) and not (gui_payload and name in LINUX_GUI_SYSTEM):
                 raise ValueError(f"unapproved non-package Linux dependency: {name} -> {resolved}")
         if file != app:
             rpath = run(["readelf", "-d", str(file)], env, root)
@@ -1477,20 +1506,8 @@ def main():
             raise ValueError("native build metadata checksum differs from application build tuple")
         if build_info.get("cargo_lock_sha256") != sha256(ROOT / "Cargo.lock"):
             raise ValueError("package Cargo.lock tuple differs from checked source")
-        files = [path for path in root.rglob("*") if path.is_file()]
         bootstrap = root / ("bili.exe" if args.target == "x86_64-pc-windows-msvc" else "bin/bili")
-        bad = [path for path in files if path.name.lower() in FORBIDDEN_NAMES or
-               (path.suffix.lower() == ".exe" and path.name.lower() != "bili.exe") or
-               path.suffix.lower() in (".pdb", ".ilk", ".exp")]
-        if bad:
-            raise ValueError(f"forbidden executable/debug artifact in package: {bad}")
-        for path in files:
-            with path.open("rb") as stream:
-                magic = stream.read(4)
-            if magic == bytes.fromhex("7f454c46") and path not in (binary, bootstrap) and ".so" not in path.name:
-                raise ValueError(f"unexpected ELF executable or non-library in package: {path}")
-            if magic[:2] == b"MZ" and path.name.lower() != "bili.exe" and path.suffix.lower() != ".dll":
-                raise ValueError(f"unexpected Windows executable in package: {path}")
+        validate_package_files(root, binary, bootstrap)
         env = {
             "TEMP": str(base), "TMP": str(base), "TMPDIR": str(base), "HOME": str(base / "home"),
             "USERPROFILE": str(base / "home"), "APPDATA": str(base / "home/AppData/Roaming"),
@@ -1506,7 +1523,7 @@ def main():
         for name in ("HOME", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
             Path(env[name]).mkdir(mode=0o700, parents=True, exist_ok=True)
         if args.target == "x86_64-unknown-linux-gnu":
-            inspect_linux(payload, inspect_env)
+            inspect_linux(payload, inspect_env, product=args.product)
             inspect_linux_bootstrap(root, inspect_env)
         else:
             inspect_windows(payload, inspect_env, product=args.product)

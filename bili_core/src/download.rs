@@ -20,6 +20,55 @@ use crate::{
 pub(crate) struct TransferOptions<'a> {
     pub cancel: &'a CancellationToken,
     pub rate_limit: Option<u64>,
+    pub budget: Option<&'a RateBudget>,
+}
+
+/// Shared across all current and resumed jobs bearing one immutable batch ID.
+pub(crate) struct RateBudget {
+    rate: u64,
+    next: tokio::sync::Mutex<tokio::time::Instant>,
+}
+impl RateBudget {
+    pub(crate) fn new(rate: u64) -> Self {
+        Self {
+            rate: rate.max(1),
+            next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
+        }
+    }
+    async fn ready(&self, cancel: &CancellationToken) -> Result<()> {
+        loop {
+            let target = {
+                let next = tokio::select! {
+                    _ = cancel.cancelled() => return Err(cancelled()),
+                    next = self.next.lock() => next,
+                };
+                *next
+            };
+            if target <= tokio::time::Instant::now() {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(cancelled()),
+                _ = tokio::time::sleep_until(target) => {}
+            }
+            // Other in-flight resources can extend the batch debt while waiting.
+        }
+    }
+    async fn wait(&self, bytes: u64, cancel: &CancellationToken) -> Result<()> {
+        // These bytes have already arrived. Charge them even when cancellation
+        // was requested by the progress callback, and retain the debt on pause.
+        let mut next = self.next.lock().await;
+        let duration = Duration::from_secs(bytes / self.rate).saturating_add(Duration::from_nanos(
+            (u128::from(bytes % self.rate) * 1_000_000_000 / u128::from(self.rate)) as u64,
+        ));
+        let target = (*next).max(tokio::time::Instant::now()) + duration;
+        *next = target;
+        drop(next);
+        tokio::select! {
+            _=cancel.cancelled()=>Err(cancelled()),
+            _=tokio::time::sleep_until(target)=>Ok(())
+        }
+    }
 }
 
 const CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024;
@@ -28,18 +77,21 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
 const MAX_REDIRECTS: usize = 5;
 const BUFFER_SIZE: usize = 128 * 1024;
 
-/// Stream one representation to its owned path; the adjacent sidecar is the
-/// only durable authority for bytes that can be resumed after a crash.
-pub(crate) async fn transfer(
-    client: &reqwest::Client,
+/// A resource whose retained bytes have been reconciled with its owned file.
+/// Holding the checkpoint borrow prevents it being changed before transfer.
+pub(crate) struct PreparedResource<'a> {
+    path: &'a Path,
+    checkpoint: &'a mut ResourceCheckpoint,
+}
+
+/// Validate all retained resources before a worker projects aggregate progress.
+/// The adjacent sidecar remains the only durable byte-offset authority.
+pub(crate) async fn prepare_resource<'a>(
     locator: &ResolvedLocator,
-    path: &Path,
-    checkpoint: &mut ResourceCheckpoint,
-    options: TransferOptions<'_>,
-    policy: &RetryPolicy,
-    progress: impl Fn(u64) + Send + Sync,
-) -> Result<()> {
-    let cancel = options.cancel;
+    path: &'a Path,
+    checkpoint: &'a mut ResourceCheckpoint,
+    cancel: &CancellationToken,
+) -> Result<PreparedResource<'a>> {
     if cancel.is_cancelled() {
         return Err(cancelled());
     }
@@ -60,10 +112,8 @@ pub(crate) async fn transfer(
     crate::state::reject_symlink(&sidecar)?;
 
     reconcile(path, &sidecar, checkpoint, cancel).await?;
-    if checkpoint.complete {
-        return Ok(());
-    }
-    if checkpoint.durable_bytes > 0
+    if !checkpoint.complete
+        && checkpoint.durable_bytes > 0
         && !checkpoint
             .strong_etag
             .as_deref()
@@ -72,47 +122,128 @@ pub(crate) async fn transfer(
         reset_resource(path, checkpoint).await?;
         persist(&sidecar, checkpoint).await?;
     }
-
-    let attempts = policy.attempts.max(1);
-    for attempt in 0..attempts {
-        if cancel.is_cancelled() {
-            checkpoint_resource(path, &sidecar, checkpoint).await?;
-            return Err(cancelled());
-        }
-        match stream_once(
-            client, locator, path, &sidecar, checkpoint, &options, &progress,
-        )
-        .await
-        {
-            Ok(()) => return Ok(()),
-            Err(failure) if failure.retryable && attempt + 1 < attempts => {
-                checkpoint_resource(path, &sidecar, checkpoint).await?;
-                let delay = retry_delay(policy, attempt, failure.retry_after);
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err(cancelled()),
-                    _ = tokio::time::sleep(delay) => {}
-                }
-            }
-            Err(failure) => {
-                checkpoint_resource(path, &sidecar, checkpoint).await?;
-                if failure.retryable {
-                    return Err(CoreError::new(
-                        ErrorCode::RetryExhausted,
-                        "resource transfer retries exhausted",
-                    ));
-                }
-                return Err(failure.error);
-            }
-        }
-    }
-    Err(CoreError::new(
-        ErrorCode::RetryExhausted,
-        "resource transfer retries exhausted",
-    ))
+    Ok(PreparedResource { path, checkpoint })
 }
 
-/// Load the bounded resource sidecar. `transfer` reconciles it with the owned
-/// file before trusting any byte offset.
+impl PreparedResource<'_> {
+    pub(crate) fn retained_progress(&self, locator: &ResolvedLocator) -> (u64, Option<u64>) {
+        let bytes = self.checkpoint.durable_bytes;
+        let total = self.checkpoint.expected_total.or(locator.expected_size);
+        (bytes, total.filter(|total| *total >= bytes))
+    }
+
+    pub(crate) async fn transfer(
+        &mut self,
+        client: &reqwest::Client,
+        locator: &ResolvedLocator,
+        options: TransferOptions<'_>,
+        policy: &RetryPolicy,
+        progress: impl Fn((u64, Option<u64>)) + Send + Sync,
+    ) -> Result<()> {
+        let cancel = options.cancel;
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        if !allowed_redirect(locator, &locator.url) {
+            return Err(CoreError::new(
+                ErrorCode::Transport,
+                "resource URL origin rejected",
+            ));
+        }
+        if self.checkpoint.complete {
+            return Ok(());
+        }
+        let sidecar = checkpoint_path(self.path);
+        let attempts = policy.attempts.max(1);
+        for attempt in 0..attempts {
+            if cancel.is_cancelled() {
+                checkpoint_resource(self.path, &sidecar, self.checkpoint).await?;
+                return Err(cancelled());
+            }
+            match stream_once(
+                client,
+                locator,
+                self.path,
+                &sidecar,
+                self.checkpoint,
+                &options,
+                &progress,
+            )
+            .await
+            {
+                Ok(()) => return Ok(()),
+                Err(failure) if failure.retryable && attempt + 1 < attempts => {
+                    checkpoint_resource(self.path, &sidecar, self.checkpoint).await?;
+                    let delay = retry_delay(policy, attempt, failure.retry_after);
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(cancelled()),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+                Err(failure) => {
+                    checkpoint_resource(self.path, &sidecar, self.checkpoint).await?;
+                    if failure.retryable {
+                        return Err(CoreError::new(
+                            ErrorCode::RetryExhausted,
+                            "resource transfer retries exhausted",
+                        ));
+                    }
+                    return Err(failure.error);
+                }
+            }
+        }
+        Err(CoreError::new(
+            ErrorCode::RetryExhausted,
+            "resource transfer retries exhausted",
+        ))
+    }
+}
+
+// Presentation only; a HEAD response never establishes resume proof.
+pub(crate) async fn probe_resource_size(
+    client: &reqwest::Client,
+    locator: &ResolvedLocator,
+) -> Option<u64> {
+    if !allowed_redirect(locator, &locator.url) {
+        return None;
+    }
+    let response = media_request(client.head(locator.url.clone()), locator)
+        .send()
+        .await
+        .ok()?;
+    if response.status() != StatusCode::OK
+        || response.url().origin() != locator.url.origin()
+        || !identity_encoded(&response)
+    {
+        return None;
+    }
+    response
+        .headers()
+        .get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
+
+#[cfg(test)]
+async fn transfer(
+    client: &reqwest::Client,
+    locator: &ResolvedLocator,
+    path: &Path,
+    checkpoint: &mut ResourceCheckpoint,
+    options: TransferOptions<'_>,
+    policy: &RetryPolicy,
+    progress: impl Fn((u64, Option<u64>)) + Send + Sync,
+) -> Result<()> {
+    prepare_resource(locator, path, checkpoint, options.cancel)
+        .await?
+        .transfer(client, locator, options, policy, progress)
+        .await
+}
+
+/// Load the bounded resource sidecar. `prepare_resource` reconciles it with the
+/// owned file before trusting any byte offset.
 pub(crate) fn load_checkpoint(path: &Path) -> Result<ResourceCheckpoint> {
     let sidecar = checkpoint_path(path);
     match std::fs::symlink_metadata(&sidecar) {
@@ -133,6 +264,31 @@ pub(crate) fn load_checkpoint(path: &Path) -> Result<ResourceCheckpoint> {
         Ok(_) => serde_json::from_slice(&std::fs::read(sidecar).map_err(CoreError::io)?)
             .map_err(|_| CoreError::new(ErrorCode::Corruption, "checkpoint sidecar is invalid")),
     }
+}
+
+/// Reuse only complete, digest-proven inputs without reacquiring a remote URL.
+/// This read-only check never repairs or truncates retained recovery data.
+pub(crate) async fn completed_resource(
+    path: &Path,
+    cancel: &CancellationToken,
+) -> Result<Option<u64>> {
+    let checkpoint = load_checkpoint(path)?;
+    if !checkpoint.complete {
+        return Ok(None);
+    }
+    crate::state::reject_symlink(path)?;
+    let (size, digest) = digest_file(path, cancel).await?;
+    if size == 0
+        || size != checkpoint.durable_bytes
+        || checkpoint.expected_total != Some(size)
+        || checkpoint.sha256.as_deref() != Some(digest.as_str())
+    {
+        return Err(CoreError::new(
+            ErrorCode::Corruption,
+            "completed resource verification failed",
+        ));
+    }
+    Ok(Some(size))
 }
 
 async fn reconcile(
@@ -196,6 +352,9 @@ async fn reconcile(
     let (_, digest) = digest_file(path, cancel).await?;
     if checkpoint.sha256.as_deref() != Some(digest.as_str())
         || checkpoint.complete && checkpoint.expected_total != Some(checkpoint.durable_bytes)
+        || checkpoint
+            .expected_total
+            .is_some_and(|total| checkpoint.durable_bytes > total)
     {
         reset_resource(path, checkpoint).await?;
         persist(sidecar, checkpoint).await?;
@@ -210,7 +369,7 @@ async fn stream_once(
     sidecar: &Path,
     checkpoint: &mut ResourceCheckpoint,
     options: &TransferOptions<'_>,
-    progress: &(impl Fn(u64) + Send + Sync),
+    progress: &(impl Fn((u64, Option<u64>)) + Send + Sync),
 ) -> std::result::Result<(), TransferFailure> {
     let cancel = options.cancel;
     let rate_limit = options.rate_limit;
@@ -230,16 +389,14 @@ async fn stream_once(
                 persist(sidecar, checkpoint)
                     .await
                     .map_err(TransferFailure::fatal)?;
+                progress((0, locator.expected_size));
                 continue;
             };
             (Some(offset), Some(etag))
         } else {
             (None, None)
         };
-        let mut request = client
-            .get(url.clone())
-            .header(header::ACCEPT_ENCODING, "identity")
-            .header(header::REFERER, locator.referer.as_str());
+        let mut request = media_request(client.get(url.clone()), locator);
         if let Some(start) = range_start {
             request = request.header(header::RANGE, format!("bytes={start}-"));
         }
@@ -304,12 +461,7 @@ async fn stream_once(
                 parse_retry_after(response.headers()),
             ));
         }
-        if response
-            .headers()
-            .get(header::CONTENT_ENCODING)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|encoding| !encoding.eq_ignore_ascii_case("identity"))
-        {
+        if !identity_encoded(&response) {
             return Err(TransferFailure::fatal(CoreError::new(
                 ErrorCode::Transport,
                 "encoded resource response rejected",
@@ -338,6 +490,7 @@ async fn stream_once(
                 persist(sidecar, checkpoint)
                     .await
                     .map_err(TransferFailure::fatal)?;
+                progress((offset, Some(offset)));
                 return Ok(());
             }
             return Err(TransferFailure::fatal(CoreError::new(
@@ -399,6 +552,7 @@ async fn stream_once(
                 persist(sidecar, checkpoint)
                     .await
                     .map_err(TransferFailure::fatal)?;
+                progress((0, locator.expected_size));
                 restarted = true;
                 url = locator.url.clone();
                 redirects = 0;
@@ -423,6 +577,7 @@ async fn stream_once(
                 persist(sidecar, checkpoint)
                     .await
                     .map_err(TransferFailure::fatal)?;
+                progress((0, locator.expected_size));
                 restarted = true;
                 url = locator.url.clone();
                 redirects = 0;
@@ -501,61 +656,76 @@ async fn stream_once(
                 .await
                 .map_err(|error| TransferFailure::fatal(CoreError::io(error)))?;
         }
-        let mut received = 0u64;
-        let mut last_reported = None;
+        // Accepted headers can reveal a total or invalidate retained bytes.
+        let total = checkpoint.expected_total;
+        progress((start_at, total));
+        let mut current = start_at;
+        let mut last_reported = start_at;
         let mut last_progress_at: Option<Instant> = None;
         let mut last_checkpoint = Instant::now();
         let download_started = Instant::now();
-        let expected_body = response.content_length();
-        let expected_end = if status == StatusCode::PARTIAL_CONTENT {
-            content_range(response.headers()).map(|r| r.1 + 1)
-        } else {
-            None
-        };
         let mut stream = response.bytes_stream();
-        loop {
+        let failure = loop {
+            if let Some(budget) = options.budget {
+                if let Err(error) = budget.ready(cancel).await {
+                    flush_stream_progress(&file, sidecar, checkpoint, current, &hasher)
+                        .await
+                        .map_err(TransferFailure::fatal)?;
+                    if last_reported != current {
+                        progress((current, total));
+                    }
+                    return Err(TransferFailure::fatal(error));
+                }
+            }
             let next = tokio::select! {
                 _ = cancel.cancelled() => {
-                    flush_stream_progress(&file, sidecar, checkpoint, start_at, received, &hasher).await.map_err(TransferFailure::fatal)?;
-                    let current = start_at + received;
-                    if last_reported != Some(current) {
-                        progress(current);
+                    flush_stream_progress(&file, sidecar, checkpoint, current, &hasher).await.map_err(TransferFailure::fatal)?;
+                    if last_reported != current {
+                        progress((current, total));
                     }
                     return Err(TransferFailure::fatal(cancelled()));
                 }
                 chunk = stream.next() => chunk,
             };
-            let Some(chunk) = next else { break };
-            let bytes = match chunk {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    file.flush()
-                        .await
-                        .map_err(|error| TransferFailure::fatal(CoreError::io(error)))?;
-                    let current = start_at + received;
-                    if last_reported != Some(current) {
-                        progress(current);
-                    }
-                    return Err(TransferFailure::retryable(
-                        CoreError::new(ErrorCode::Transport, "resource stream interrupted"),
-                        None,
-                    ));
+            let bytes = match next {
+                Some(Ok(bytes)) => bytes,
+                Some(Err(_)) => break Some(("resource stream interrupted", true)),
+                None if total.is_some_and(|total| current < total) => {
+                    break Some(("resource ended before expected length", true));
                 }
+                None => break None,
+            };
+            let Some(end) = current
+                .checked_add(bytes.len() as u64)
+                .filter(|end| total.is_none_or(|total| *end <= total))
+            else {
+                break Some(("resource exceeded expected length", false));
             };
             file.write_all(&bytes)
                 .await
                 .map_err(|error| TransferFailure::fatal(CoreError::io(error)))?;
             hasher.update(&bytes);
-            received += bytes.len() as u64;
-            let current = start_at + received;
-            if last_reported != Some(current)
+            current = end;
+            if last_reported != current
                 && last_progress_at.is_none_or(|last| last.elapsed() >= PROGRESS_INTERVAL)
             {
-                progress(current);
-                last_reported = Some(current);
+                progress((current, total));
+                last_reported = current;
                 last_progress_at = Some(Instant::now());
             }
+            if let Some(budget) = options.budget {
+                if let Err(error) = budget.wait(bytes.len() as u64, cancel).await {
+                    flush_stream_progress(&file, sidecar, checkpoint, current, &hasher)
+                        .await
+                        .map_err(TransferFailure::fatal)?;
+                    if last_reported != current {
+                        progress((current, total));
+                    }
+                    return Err(TransferFailure::fatal(error));
+                }
+            }
             if let Some(limit) = rate_limit.filter(|limit| *limit > 0) {
+                let received = current - start_at;
                 let fractional_nanos =
                     ((u128::from(received % limit) * 1_000_000_000) / u128::from(limit)) as u64;
                 let target = Duration::from_secs(received / limit)
@@ -564,10 +734,9 @@ async fn stream_once(
                 if !wait.is_zero() {
                     tokio::select! {
                         _ = cancel.cancelled() => {
-                            flush_stream_progress(&file, sidecar, checkpoint, start_at, received, &hasher).await.map_err(TransferFailure::fatal)?;
-                            let current = start_at + received;
-                            if last_reported != Some(current) {
-                                progress(current);
+                            flush_stream_progress(&file, sidecar, checkpoint, current, &hasher).await.map_err(TransferFailure::fatal)?;
+                            if last_reported != current {
+                                progress((current, total));
                             }
                             return Err(TransferFailure::fatal(cancelled()));
                         }
@@ -575,40 +744,47 @@ async fn stream_once(
                     }
                 }
             }
-            if start_at + received - checkpoint.durable_bytes >= CHECKPOINT_BYTES
-                || last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL
+            if checkpoint.strong_etag.is_some()
+                && total != Some(current)
+                && (current - checkpoint.durable_bytes >= CHECKPOINT_BYTES
+                    || last_checkpoint.elapsed() >= CHECKPOINT_INTERVAL)
             {
-                flush_stream_progress(&file, sidecar, checkpoint, start_at, received, &hasher)
+                flush_stream_progress(&file, sidecar, checkpoint, current, &hasher)
                     .await
                     .map_err(TransferFailure::fatal)?;
                 last_checkpoint = Instant::now();
             }
-        }
-        let current = start_at + received;
-        if last_reported != Some(current) {
-            progress(current);
-        }
-        if expected_body.is_some_and(|length| received != length)
-            || expected_end.is_some_and(|end| start_at + received != end)
-            || checkpoint
-                .expected_total
-                .is_some_and(|total| start_at + received != total)
-        {
+        };
+        if let Some((operation, interrupted)) = failure {
+            // Drain the original Tokio file before checkpointing or rolling back
+            // from a separate handle. Only a proven incomplete prefix can advance.
             file.flush()
                 .await
                 .map_err(|error| TransferFailure::fatal(CoreError::io(error)))?;
+            if interrupted
+                && current > checkpoint.durable_bytes
+                && total.is_none_or(|total| current < total)
+                && checkpoint.strong_etag.is_some()
+            {
+                flush_stream_progress(&file, sidecar, checkpoint, current, &hasher)
+                    .await
+                    .map_err(TransferFailure::fatal)?;
+            }
+            if last_reported != checkpoint.durable_bytes {
+                progress((checkpoint.durable_bytes, total));
+            }
             return Err(TransferFailure::retryable(
-                CoreError::new(
-                    ErrorCode::Transport,
-                    "resource ended before expected length",
-                ),
+                CoreError::new(ErrorCode::Transport, operation),
                 None,
             ));
+        }
+        if last_reported != current {
+            progress((current, total));
         }
         file.sync_all()
             .await
             .map_err(|error| TransferFailure::fatal(CoreError::io(error)))?;
-        checkpoint.durable_bytes = start_at + received;
+        checkpoint.durable_bytes = current;
         checkpoint.sha256 = Some(format!("{:x}", hasher.finalize()));
         checkpoint.complete = false;
         if checkpoint.expected_total.is_none() {
@@ -632,6 +808,9 @@ async fn stream_once(
         persist(sidecar, checkpoint)
             .await
             .map_err(TransferFailure::fatal)?;
+        if total.is_none() {
+            progress((current, checkpoint.expected_total));
+        }
         return Ok(());
     }
 }
@@ -646,12 +825,10 @@ async fn flush_stream_progress(
     file: &tokio::fs::File,
     sidecar: &Path,
     checkpoint: &mut ResourceCheckpoint,
-    start_at: u64,
-    received: u64,
+    durable_bytes: u64,
     hasher: &Sha256,
 ) -> Result<()> {
     file.sync_all().await.map_err(CoreError::io)?;
-    let durable_bytes = start_at.saturating_add(received);
     if file.metadata().await.map_err(CoreError::io)?.len() < durable_bytes {
         return Err(CoreError::new(
             ErrorCode::Filesystem,
@@ -741,6 +918,23 @@ async fn hash_prefix(path: &Path, cancel: &CancellationToken) -> Result<Sha256> 
     }
     Ok(hasher)
 }
+
+fn media_request(
+    request: reqwest::RequestBuilder,
+    locator: &ResolvedLocator,
+) -> reqwest::RequestBuilder {
+    request
+        .header(header::ACCEPT_ENCODING, "identity")
+        .header(header::REFERER, locator.referer.as_str())
+}
+
+fn identity_encoded(response: &reqwest::Response) -> bool {
+    response
+        .headers()
+        .get(header::CONTENT_ENCODING)
+        .is_none_or(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
+}
+
 fn allowed_redirect(locator: &ResolvedLocator, url: &Url) -> bool {
     if locator.allows(url)
         && url.username().is_empty()
@@ -844,5 +1038,8 @@ impl TransferFailure {
     }
 }
 
+#[cfg(test)]
+#[path = "download/process_recovery.rs"]
+mod process_recovery;
 #[cfg(test)]
 mod transfer_recovery;

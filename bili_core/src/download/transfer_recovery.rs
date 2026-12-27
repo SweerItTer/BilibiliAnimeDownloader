@@ -1,7 +1,9 @@
 use super::*;
+use std::sync::Arc;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::Notify,
 };
 
 fn locator(url: Url, expected_size: Option<u64>) -> ResolvedLocator {
@@ -16,6 +18,13 @@ fn locator(url: Url, expected_size: Option<u64>) -> ResolvedLocator {
 }
 
 async fn serve(responses: Vec<String>) -> (Url, tokio::task::JoinHandle<Vec<String>>) {
+    serve_after_progress(responses, None).await
+}
+
+async fn serve_after_progress(
+    responses: Vec<String>,
+    mut first_body: Option<Arc<Notify>>,
+) -> (Url, tokio::task::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
@@ -32,6 +41,11 @@ async fn serve(responses: Vec<String>) -> (Url, tokio::task::JoinHandle<Vec<Stri
             }
             requests.push(String::from_utf8_lossy(&request).into_owned());
             socket.write_all(response.as_bytes()).await.unwrap();
+            if let Some(progress) = first_body.take() {
+                tokio::time::timeout(Duration::from_secs(5), progress.notified())
+                    .await
+                    .expect("client did not consume the response prefix");
+            }
             socket.shutdown().await.unwrap();
         }
         requests
@@ -89,8 +103,155 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+#[tokio::test]
+async fn concurrent_resources_share_one_batch_budget() {
+    let root = tempfile::tempdir().unwrap();
+    let payload = "x".repeat(100);
+    let headers = "Content-Length: 100\r\nETag: \"shared-budget\"\r\n";
+    let (first_url, first_server) = serve(vec![response("200 OK", headers, &payload)]).await;
+    let (second_url, second_server) = serve(vec![response("200 OK", headers, &payload)]).await;
+    let budget = RateBudget::new(1000);
+    let client = reqwest::Client::new();
+    let cancel = CancellationToken::new();
+    let policy = RetryPolicy {
+        attempts: 1,
+        base_delay: Duration::ZERO,
+    };
+    let mut first = ResourceCheckpoint::default();
+    let mut second = ResourceCheckpoint::default();
+    let first_path = root.path().join("first.media");
+    let second_path = root.path().join("second.media");
+    let first_locator = locator(first_url, Some(100));
+    let second_locator = locator(second_url, Some(100));
+    let started = Instant::now();
+    let (a, b) = tokio::join!(
+        transfer(
+            &client,
+            &first_locator,
+            &first_path,
+            &mut first,
+            TransferOptions {
+                cancel: &cancel,
+                rate_limit: None,
+                budget: Some(&budget)
+            },
+            &policy,
+            |_| {}
+        ),
+        transfer(
+            &client,
+            &second_locator,
+            &second_path,
+            &mut second,
+            TransferOptions {
+                cancel: &cancel,
+                rate_limit: None,
+                budget: Some(&budget)
+            },
+            &policy,
+            |_| {}
+        )
+    );
+    first_server.await.unwrap();
+    second_server.await.unwrap();
+    a.unwrap();
+    b.unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(190));
+    assert_eq!(std::fs::read(first_path).unwrap(), payload.as_bytes());
+    assert_eq!(std::fs::read(second_path).unwrap(), payload.as_bytes());
+    assert_eq!(first.durable_bytes + second.durable_bytes, 200);
+}
+
+#[tokio::test]
+async fn cancelled_batch_debt_blocks_resumed_resource_before_receiving_more_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("paused.media");
+    let payload = "x".repeat(1024);
+    let (url, server) = serve(vec![response(
+        "200 OK",
+        "Content-Length: 1024\r\nETag: \"pause-debt\"\r\n",
+        &payload[..512],
+    )])
+    .await;
+    let budget = RateBudget::new(1);
+    let client = reqwest::Client::new();
+    let policy = RetryPolicy {
+        attempts: 1,
+        base_delay: Duration::ZERO,
+    };
+    let cancel = CancellationToken::new();
+    let signal = cancel.clone();
+    let mut checkpoint = ResourceCheckpoint::default();
+    let first = transfer(
+        &client,
+        &locator(url, Some(1024)),
+        &path,
+        &mut checkpoint,
+        TransferOptions {
+            cancel: &cancel,
+            rate_limit: None,
+            budget: Some(&budget),
+        },
+        &policy,
+        move |(bytes, _)| {
+            if bytes > 0 {
+                signal.cancel();
+            }
+        },
+    )
+    .await;
+    server.await.unwrap();
+    assert_eq!(first.unwrap_err().code, ErrorCode::Cancelled);
+    let retained = checkpoint.durable_bytes;
+    assert!(retained > 0 && retained < 1024);
+
+    let headers = format!("Content-Length: {}\r\nContent-Range: bytes {retained}-1023/1024\r\nETag: \"pause-debt\"\r\n", 1024 - retained);
+    let (url, server) = serve(vec![response(
+        "206 Partial Content",
+        &headers,
+        &payload[retained as usize..],
+    )])
+    .await;
+    let retry_cancel = CancellationToken::new();
+    let retry_locator = locator(url, Some(1024));
+    let (premature, result) = {
+        let resumed = transfer(
+            &client,
+            &retry_locator,
+            &path,
+            &mut checkpoint,
+            TransferOptions {
+                cancel: &retry_cancel,
+                rate_limit: None,
+                budget: Some(&budget),
+            },
+            &policy,
+            |_| {},
+        );
+        tokio::pin!(resumed);
+        match tokio::time::timeout(Duration::from_millis(50), resumed.as_mut()).await {
+            Ok(result) => (true, result),
+            Err(_) => {
+                retry_cancel.cancel();
+                (false, resumed.await)
+            }
+        }
+    };
+    let requests = server.await.unwrap();
+    assert!(!premature, "resume must retain the previous batch debt");
+    assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+    assert!(requests[0].contains(&format!("range: bytes={retained}-")));
+    assert_eq!(
+        checkpoint.durable_bytes, retained,
+        "resume must wait before consuming another response chunk"
+    );
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), retained);
+    assert_eq!(load_checkpoint(&path).unwrap().durable_bytes, retained);
+}
+
 async fn run(url: Url, path: &Path, checkpoint: &mut ResourceCheckpoint) -> Result<()> {
     let client = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
@@ -102,6 +263,7 @@ async fn run(url: Url, path: &Path, checkpoint: &mut ResourceCheckpoint) -> Resu
         TransferOptions {
             cancel: &CancellationToken::new(),
             rate_limit: None,
+            budget: None,
         },
         &RetryPolicy {
             attempts: 1,
@@ -433,24 +595,104 @@ async fn weak_validator_discards_partial_bytes_before_request() {
 }
 
 #[tokio::test]
-async fn short_body_never_advances_durable_checkpoint() {
-    let (url, server) = serve(vec![response(
-        "200 OK",
-        "Content-Length: 6\r\nETag: \"v1\"\r\n",
-        "abc",
-    )])
-    .await;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("resource.bin");
-    let mut checkpoint = ResourceCheckpoint::default();
+async fn interrupted_body_reuses_only_a_proven_prefix_on_same_path() {
+    for (headers, body, manifest_total, total, retained) in [
+        (
+            "Content-Length: 6\r\nETag: \"v1\"\r\n",
+            "a",
+            None,
+            Some(6),
+            1,
+        ),
+        ("ETag: \"v1\"\r\n", "a", Some(6), Some(6), 1),
+        (
+            "Transfer-Encoding: chunked\r\nETag: \"v1\"\r\n",
+            "1\r\na\r\n",
+            None,
+            None,
+            1,
+        ),
+        (
+            "Transfer-Encoding: chunked\r\nETag: W/\"v1\"\r\n",
+            "1\r\na\r\n",
+            None,
+            None,
+            0,
+        ),
+    ] {
+        let prefix_written = Arc::new(Notify::new());
+        let retry = if retained > 0 {
+            response(
+                "206 Partial Content",
+                "Content-Length: 5\r\nContent-Range: bytes 1-5/6\r\nETag: \"v1\"\r\n",
+                "bcdef",
+            )
+        } else {
+            response("200 OK", "Content-Length: 6\r\n", "abcdef")
+        };
+        let (url, server) = serve_after_progress(
+            vec![response("200 OK", headers, body), retry],
+            Some(prefix_written.clone()),
+        )
+        .await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resource.bin");
+        let mut checkpoint = ResourceCheckpoint::default();
+        let error = transfer(
+            &client,
+            &locator(url.clone(), manifest_total),
+            &path,
+            &mut checkpoint,
+            TransferOptions {
+                cancel: &CancellationToken::new(),
+                rate_limit: None,
+                budget: None,
+            },
+            &RetryPolicy {
+                attempts: 1,
+                base_delay: Duration::ZERO,
+            },
+            move |(bytes, _)| {
+                if bytes > 0 {
+                    prefix_written.notify_one();
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RetryExhausted);
+        let mut checkpoint = load_checkpoint(&path).unwrap();
+        assert_eq!(checkpoint.durable_bytes, retained as u64);
+        assert_eq!(checkpoint.expected_total, total);
+        assert!(!checkpoint.complete);
+        let prefix = &b"a"[..retained];
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), prefix);
+        assert_eq!(checkpoint.sha256, Some(digest(prefix)));
 
-    let error = run(url, &path, &mut checkpoint).await.unwrap_err();
-
-    assert_eq!(error.code, ErrorCode::RetryExhausted);
-    assert_eq!(checkpoint.durable_bytes, 0);
-    assert!(!checkpoint.complete);
-    assert_eq!(tokio::fs::metadata(path).await.unwrap().len(), 0);
-    server.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), run(url, &path, &mut checkpoint))
+            .await
+            .unwrap()
+            .unwrap();
+        let requests = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(requests.len(), 2);
+        let retry = requests[1].to_ascii_lowercase();
+        assert_eq!(retry.contains("\r\nrange: bytes=1-\r\n"), retained > 0);
+        assert_eq!(retry.contains("\r\nif-range: \"v1\"\r\n"), retained > 0);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"abcdef");
+        let completed = load_checkpoint(&path).unwrap();
+        assert!(completed.complete);
+        assert_eq!(completed.durable_bytes, 6);
+        assert_eq!(completed.expected_total, Some(6));
+        assert_eq!(completed.sha256, Some(digest(b"abcdef")));
+    }
 }
 
 #[test]
@@ -472,50 +714,58 @@ fn honors_delta_seconds_and_http_date_retry_after() {
 
 #[tokio::test]
 async fn cancellation_during_rate_limit_flushes_latest_bytes() {
-    let (url, server) = serve(vec![response(
-        "200 OK",
-        "Content-Length: 3\r\nETag: \"v1\"\r\n",
-        "xyz",
-    )])
-    .await;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("resource.bin");
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
-    let cancel = CancellationToken::new();
-    let progress_cancel = cancel.clone();
-    let mut checkpoint = ResourceCheckpoint::default();
+    for shared in [false, true] {
+        let (url, server) = serve(vec![response(
+            "200 OK",
+            "Content-Length: 3\r\nETag: \"v1\"\r\n",
+            "xyz",
+        )])
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resource.bin");
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let progress_cancel = cancel.clone();
+        let mut checkpoint = ResourceCheckpoint::default();
+        let budget = RateBudget::new(1);
 
-    let result = transfer(
-        &client,
-        &locator(url, None),
-        &path,
-        &mut checkpoint,
-        TransferOptions {
-            cancel: &cancel,
-            rate_limit: Some(1),
-        },
-        &RetryPolicy {
-            attempts: 1,
-            base_delay: Duration::ZERO,
-        },
-        move |_| progress_cancel.cancel(),
-    )
-    .await;
+        let result = transfer(
+            &client,
+            &locator(url, None),
+            &path,
+            &mut checkpoint,
+            TransferOptions {
+                cancel: &cancel,
+                rate_limit: if shared { None } else { Some(1) },
+                budget: shared.then_some(&budget),
+            },
+            &RetryPolicy {
+                attempts: 1,
+                base_delay: Duration::ZERO,
+            },
+            move |(bytes, _)| {
+                if bytes > 0 {
+                    progress_cancel.cancel();
+                }
+            },
+        )
+        .await;
 
-    assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
-    assert!(checkpoint.durable_bytes > 0);
-    assert_eq!(
-        tokio::fs::metadata(&path).await.unwrap().len(),
-        checkpoint.durable_bytes
-    );
-    let persisted = load_checkpoint(&path).unwrap();
-    assert_eq!(persisted.durable_bytes, checkpoint.durable_bytes);
-    assert_eq!(persisted.sha256, checkpoint.sha256);
-    assert!(!persisted.complete);
-    server.await.unwrap();
+        assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+        assert!(checkpoint.durable_bytes > 0);
+        assert_eq!(
+            tokio::fs::metadata(&path).await.unwrap().len(),
+            checkpoint.durable_bytes
+        );
+        let persisted = load_checkpoint(&path).unwrap();
+        assert_eq!(persisted.durable_bytes, checkpoint.durable_bytes);
+        assert_eq!(persisted.sha256, checkpoint.sha256);
+        assert!(!persisted.complete);
+        server.await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -545,6 +795,7 @@ async fn retries_transient_responses_with_a_finite_attempt_budget() {
         TransferOptions {
             cancel: &CancellationToken::new(),
             rate_limit: None,
+            budget: None,
         },
         &RetryPolicy {
             attempts: 2,
@@ -591,6 +842,7 @@ async fn stops_after_retry_policy_attempts_are_exhausted() {
         TransferOptions {
             cancel: &CancellationToken::new(),
             rate_limit: None,
+            budget: None,
         },
         &RetryPolicy {
             attempts: 2,

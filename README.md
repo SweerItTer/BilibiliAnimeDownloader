@@ -2,63 +2,79 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A Rust CLI for searching and downloading Bilibili videos. It can combine downloaded audio and video into a playable file and save subtitle and danmaku files. `bili_core` is reusable by Rust applications; `bili` is the command-line client.
+BiliDL searches and downloads Bilibili videos. The native desktop app uses GPUI, the headless Rust CLI runs as `bili`, and both use the reusable `bili_core` library.
 
-## Download and status
+For everyday use, start with the [usage guide](USAGE.md). See the [full CLI reference](CLI.md) for all commands and flags.
 
-Version `2.0.0-alpha.6` is a Linux x86_64 CLI prerelease. Its package and checksums are available on the [version's release page](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases/tag/v2.0.0-alpha.6). Release CI validates packages offline; online checks are separate, explicitly authorized manual acceptance, and access to external services is not guaranteed. Older releases contain the former Python application. Windows packages are not included in this Alpha; macOS is out of scope.
+## Download and install
 
-Download the Linux package from that page, verify it using the published checksums, extract it, and keep its `bin/` and `lib/` directories together. Then run `./bin/bili --help` from the extracted package directory.
+**Published:** [v2.0.0-alpha.6](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases/tag/v2.0.0-alpha.6) is a Linux x86_64 CLI prerelease. There is no Windows or desktop GUI release asset for this version.
 
-## Quick start
+**Current source:** This branch includes the native desktop app and builds both GUI and CLI for Windows x86_64. The Windows GUI ZIP and improved download progress were checked locally and have not been published.
 
-Replace `KEYWORD` with a search term and `VIDEO_ID` with an ID from the results (for example, `BV...` or `av` followed by its numeric ID). Search does not start a download automatically. These examples use anonymous access and do not read a saved login:
+- **Linux CLI:** Download the archive from [Releases](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases) and check its published checksum. Extract the entire archive and leave its directory layout intact. Run `./bin/bili --help` from the package directory.
+- **Windows GUI or CLI:** When a matching ZIP is available from Releases or a trusted build, check its checksum and extract the entire ZIP to a writable directory. Keep `CURRENT` and `versions/` alongside the root `bili.exe`. Open `bili.exe` from the GUI package to launch the window. In the CLI package, open PowerShell and run `.\bili.exe --help`.
 
-```sh
-./bin/bili search "KEYWORD" --type video --page 1 --auth anonymous
-./bin/bili download VIDEO_ID --list-resolutions --parts all --auth anonymous
-./bin/bili download VIDEO_ID --parts all --output "$HOME/Videos/Bilibili" --auth anonymous
-```
+## Build from source
 
-Use `--list-resolutions` to view each part's quality IDs, actual dimensions, frame rate, codec and access status without starting a download. Select a listed Quality ID with `download VIDEO_ID --quality QUALITY_ID`; dimensions and Stream IDs are different values. Missing metadata or access reasons appear as unknown. Use `--parts 1,3-5` to choose parts, or `qualities VIDEO_ID --part 3` for one part. Add `--json` for machine-readable output. On Windows, use `.\bili.exe` in PowerShell with the same arguments.
+Run the commands below from the repository root. Use `rustup` with the Rust version pinned in `rust-toolchain.toml` and Python 3.11.9 or later. The build script compiles the pinned FFmpeg 8.0.3 shared libraries; installing an `ffmpeg` command is not a substitute. See [BUILDING.md](BUILDING.md) for the full prerequisites and packaging instructions.
 
-The CLI prints completed file paths. It does not install or launch a video player. Use `./bin/bili --help` for other commands and options.
-
-## Checking and installing updates
-
-A CLI **built from this branch** supports checking and manually installing updates from a compatible versioned package. Use isolated installations for this unreleased updater. The published `2.0.0-alpha.6` package has no `update` subcommand:
+**Linux x86_64 CLI:** Install a C compiler, `make`, NASM, `pkg-config`, and Clang/libclang.
 
 ```sh
-./bin/bili update --check
-./bin/bili update
+export FFMPEG_DIR="$PWD/target/native/x86_64-unknown-linux-gnu"
+python3 scripts/build_ffmpeg.py --target x86_64-unknown-linux-gnu
+cargo build -p core-cli --release --locked --target x86_64-unknown-linux-gnu
+LD_LIBRARY_PATH="$FFMPEG_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  ./target/x86_64-unknown-linux-gnu/release/bili --help
 ```
 
-Checks read a fixed HTTPS static index; archives download directly from the matching tagged GitHub Release. The client does not call the Releases API or require an API key. `--pre-release` also considers pre-release versions for that one command (`--pre-release=false` forces the stable channel even when the settings file opts in).
-
-The updater uses the same versioned installation protocol on Linux and native Windows. In Windows PowerShell, run:
+**Windows x86_64 GUI and CLI:** Use a Visual Studio 2022 x64 Developer PowerShell with MSVC and the Windows SDK. Install Clang/libclang and put MSYS2 Bash, `make`, NASM, and `diffutils` on `PATH` after the MSVC tools. The GUI needs the SDK's x64 `fxc.exe`. If it is not on `PATH`, set `GPUI_FXC_PATH` to its full path. For localized Visual Studio installs, see [BUILDING.md](BUILDING.md#windows-x86_64).
 
 ```powershell
-.\bili.exe update --check
-.\bili.exe update
+rustup target add x86_64-pc-windows-msvc
+$env:FFMPEG_DIR = "$PWD\target\native\x86_64-pc-windows-msvc"
+python scripts/build_ffmpeg.py --target x86_64-pc-windows-msvc
+cargo build -p core-cli -p gui --release --locked --target x86_64-pc-windows-msvc
+$env:Path = "$env:FFMPEG_DIR\bin;$env:Path"
+.\target\x86_64-pc-windows-msvc\release\bili.exe --help
 ```
 
-For the first compatible package, extract the complete tree into a writable installation directory. Later updates locate that directory from the running executable, prepare and validate a separate version, then switch `CURRENT`; they do not overwrite the running payload or delete the previous version. Windows retains the canonical executable path when checking and starting deeply installed payloads, including paths with spaces or non-ASCII names. Filesystem path and component limits still apply.
+For a distributable desktop ZIP, see the [GUI packaging instructions](gui/README.md#native-windows-build-and-packaging).
 
-`2.0.0-alpha.6` predates this protocol and cannot update itself: extract the first compatible package into a new directory by hand.
+## Use BiliDL with Codex CLI or Claude Code
 
-The shared protocol, descriptor format, configuration keys, verification results and known limits are documented in [the update protocol spec](.trellis/spec/bili_core/backend/update-protocol.md). `auto_update` there is a GUI-only preference; the CLI only ever checks unless you run `bili update` yourself.
+Install the assistant you want to use. These commands come from the [OpenAI Codex CLI guide](https://learn.chatgpt.com/docs/codex/cli) and the [Anthropic Claude Code quickstart](https://code.claude.com/docs/en/quickstart).
 
-## Login and privacy
+On Linux:
 
-Login is not saved by default. For a one-command QR login, use `--auth qr` on the command that needs it, such as `download`; the login ends when that command ends. To use a QR login in later commands, explicitly save it with `./bin/bili login qr --remember`, then use `--auth stored`. Secure OS storage is preferred; if unavailable, the CLI warns that saved login may be stored as plaintext in the local user configuration directory. Never save test-only credentials or put cookies in command text, logs, or reports.
+```sh
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
+curl -fsSL https://claude.ai/install.sh | bash
+```
 
-Only download content you are authorized to save. The application does not bypass login, entitlements, regional restrictions, or DRM. If the website asks for additional verification, stop; the CLI reports an error.
+In Windows PowerShell:
 
-## Limits and build
+```powershell
+powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
+irm https://claude.ai/install.ps1 | iex
+```
 
-This branch adds the native desktop GUI; the Alpha release still targets Linux x86_64, and Windows release assets are not published yet. Aria2, verification WebView, search sorting, and corrupted-segment repair are not included. Stability, performance, and recovery have not been fully tested. FFmpeg is supplied as replaceable shared libraries; no FFmpeg executable or player is shipped or launched. The application is under the [MIT License with Commons Clause](LICENSE); FFmpeg and other third-party components have separate terms in the package notices.
+Open a new terminal, start `codex` or `claude`, and follow its sign-in prompts. Give the assistant the path to the **CLI** package entry and let it run the command in the terminal. For example, ask it to run the following anonymous search, summarize the results, and stop without downloading:
 
-See [BUILDING.md](BUILDING.md) for developer build requirements and commands.
+```sh
+./bin/bili search "KEYWORD" --type video --json --auth anonymous
+```
+
+Replace `KEYWORD` with your search term. In Windows PowerShell, use `.\bili.exe` from the CLI package instead. With `--json`, parse stdout one JSON record per line; keep stderr separate and check the process exit code before treating the request as successful.
+
+### MCP
+
+BiliDL has no built-in MCP endpoint. Do not use `mcp add` to register the `bili` executable; run it directly in the terminal. OMP and noVNC are external tools for testing the desktop UI, not part of BiliDL.
+
+Never put Bilibili cookies, tokens, or other download credentials in assistant prompts. Only download content you are authorized to save. If Bilibili asks for additional verification, stop.
+
+BiliDL uses the [MIT License with Commons Clause](LICENSE). FFmpeg and other dependencies have separate terms in the package notices.
 
 ## Community
 

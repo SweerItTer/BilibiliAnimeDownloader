@@ -1,4 +1,4 @@
-Third-party notices for Bilibili CLI packages
+Third-party notices for Bilibili packages
 
 Application
 -----------

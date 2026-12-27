@@ -14,11 +14,12 @@ import tempfile
 
 import tarfile
 import tomllib
+
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY_PREFIX = "registry+https://github.com/rust-lang/crates.io-index"
 LICENSE_IDS = frozenset({
     "0BSD", "Apache-2.0", "Artistic-2.0", "BSD-2-Clause", "BSD-3-Clause",
-    "BSL-1.0", "CDLA-Permissive-2.0", "ISC", "MIT", "MPL-2.0", "OpenSSL",
+    "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0", "ISC", "MIT", "MPL-2.0", "OpenSSL",
     "Unicode-3.0", "Unicode-DFS-2016", "Unlicense", "WTFPL", "Zlib",
 })
 LICENSE_FILES = {"license", "copying", "notice", "unlicense", "copyright"}
@@ -281,7 +282,7 @@ def pinned_declared_license(package, version, declaration, output_root):
         raise ValueError(f"no exact pinned full-text source for {package} {version} ({declaration})")
     return fetch_pinned_text(
         source, f"{package}-{version}", output_root,
-        f"pinned canonical SPDX license text: {source['url']}",
+        f"pinned full license text: {source['url']}",
     )
 
 
