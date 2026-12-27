@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## [2.0.0-alpha.7] - 2026-12-27
+## [2.0.0-alpha.8] - 2026-12-27
 
 ### ✨ Features
 
@@ -86,6 +86,7 @@
 - Archive successful CI runs' non-product handoffs in GHCR with digest-pinned readback before deleting Actions copies. Use a trusted default-branch workflow; preserve failed-run inputs and both SDK verification modes without uploading the unused rlib SDK archive.
 - Publish the Windows x86_64 GUI ZIP with the Linux CLI from the same tag workflow. Both packages require independent verification before publication.
 - Rebuild and deploy the static update catalog after publication. Manual runs can refresh the catalog without building or publishing a release.
+- Keep `Cargo.lock` checkouts LF on both Linux and Windows so the byte-for-byte SHA-256 check matches across platforms.
 
 
 ### ✅ Tests
@@ -93,6 +94,10 @@
 - Add disposable debugging of the actual native GUI with private settings/tasks/output, memory-only accounts, required process-local proxy restrictions and no update worker. Preserve the private settings destination when resetting appearance.
 - Add bounded local API response replay for the real Core and GUI detail/selection/configuration path; reject missing responses without live fallback and remove the alternate Review GUI. Supply reproducible synthetic scenarios through `scripts/debug_gui.py`.
 - Add an offline child-process crash regression for committed job recovery, uncommitted media tails and Range continuation with ETag and SHA-256 checks. This covers process termination, not physical power-loss qualification.
+
+## [2.0.0-alpha.7] - 2026-12-27
+
+The Linux and Windows packages passed independent qualification, but publication rejected the Windows `Cargo.lock` digest because CRLF checkout changed the bytes. No release assets were published. The tag is retained.
 
 ## [2.0.0-alpha.6] - 2026-10-29
 

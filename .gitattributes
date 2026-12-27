@@ -1,3 +1,6 @@
+# Release workers hash the raw Cargo.lock bytes.
+/Cargo.lock text eol=lf
+
 # Trellis: append-only developer journals should merge cleanly across
 # parallel sessions/worktrees — each session only appends a new block, so
 # there is nothing to actually conflict on.
