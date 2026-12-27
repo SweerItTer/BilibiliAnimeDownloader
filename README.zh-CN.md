@@ -8,12 +8,14 @@ BiliDL 用于搜索和下载 Bilibili 视频。原生桌面应用使用 GPUI；R
 
 ## 下载与安装
 
-**已发布：** [v2.0.0-alpha.6](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases/tag/v2.0.0-alpha.6) 是 Linux x86_64 命令行预发布版。该版本没有 Windows 或桌面 GUI 发布包。
+下载请前往 [Releases](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases)。`v2.0.0-alpha.7` 预发布版计划提供两个应用包：Windows x64 原生 GUI ZIP 和 Linux x64 CLI 压缩包。
 
-**当前源码：** 此分支包含原生桌面应用，可构建 Windows x86_64 GUI 和 CLI。Windows GUI ZIP 和下载进度改进已在本地验证，尚未发布。
+对应安装包发布后，下载并对照该版本的 `SHA256SUMS` 核验。将压缩包完整解压到可写目录，保留原有目录结构。
 
-- **Linux CLI：** 从 [Releases](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases) 下载压缩包并核对校验值。完整解压，不拆分目录，在解压目录运行 `./bin/bili --help`。
-- **Windows GUI 或 CLI：** 如果 Releases 或可信构建提供了对应的 ZIP，先核对校验值，再完整解压到可写目录。保留根目录的 `bili.exe`、`CURRENT` 和 `versions/`。打开 GUI 包的 `bili.exe` 即可启动；使用 CLI 时，在 CLI 包根目录打开 PowerShell，运行 `.\bili.exe --help`。
+- **Windows x64 GUI：** 解压 ZIP 后打开 `bili.exe`，保留同目录下的 `CURRENT` 和 `versions/`。
+- **Linux x64 CLI：** 在解压后的软件包目录中运行 `./bin/bili --help`。
+
+如果安装过仅提供 Linux CLI 的 [v2.0.0-alpha.6](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases/tag/v2.0.0-alpha.6)，请将新包手动解压到另一个目录。Alpha 6 无法原地升级到新的目录结构。
 
 ## 从源码构建
 

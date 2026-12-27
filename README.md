@@ -8,12 +8,14 @@ For everyday use, start with the [usage guide](USAGE.md). See the [full CLI refe
 
 ## Download and install
 
-**Published:** [v2.0.0-alpha.6](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases/tag/v2.0.0-alpha.6) is a Linux x86_64 CLI prerelease. There is no Windows or desktop GUI release asset for this version.
+Check [Releases](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases) for downloads. The `v2.0.0-alpha.7` prerelease is planned to ship two application packages: a Windows x64 native GUI ZIP and a Linux x64 CLI archive.
 
-**Current source:** This branch includes the native desktop app and builds both GUI and CLI for Windows x86_64. The Windows GUI ZIP and improved download progress were checked locally and have not been published.
+When your package is available, check it against the release's `SHA256SUMS`. Extract the entire archive to a writable directory and keep its directory layout intact.
 
-- **Linux CLI:** Download the archive from [Releases](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases) and check its published checksum. Extract the entire archive and leave its directory layout intact. Run `./bin/bili --help` from the package directory.
-- **Windows GUI or CLI:** When a matching ZIP is available from Releases or a trusted build, check its checksum and extract the entire ZIP to a writable directory. Keep `CURRENT` and `versions/` alongside the root `bili.exe`. Open `bili.exe` from the GUI package to launch the window. In the CLI package, open PowerShell and run `.\bili.exe --help`.
+- **Windows x64 GUI:** Open `bili.exe` from the extracted ZIP. Keep `CURRENT` and `versions/` alongside it.
+- **Linux x64 CLI:** Run `./bin/bili --help` from the extracted package directory.
+
+If you installed the Linux-only [v2.0.0-alpha.6](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases/tag/v2.0.0-alpha.6), manually extract the new package into a separate directory. Alpha 6 cannot update to the new layout in place.
 
 ## Build from source
 

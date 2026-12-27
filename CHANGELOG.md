@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [2.0.0-alpha.7] - 2026-12-27
+
 ### ✨ Features
 
 - Restructure the native GUI around browsing, content details and one shared single/bulk download dialog. Add strict per-part quality checks, batch directories and rate limits, retained admission receipts, grouped three-state history, media information, Windows file location and ownership-verified recycling.
@@ -40,11 +42,11 @@
 - Keep the GUI header and window controls readable over background photos, remove duplicate title-bar branding, and disable history verification actions while another request is pending.
 - Keep disabled GUI button labels readable in Light and Dark appearances by applying the native disabled tint once.
 - Bound download preparation to a floating dialog, move batch limits into collapsed advanced options, and inherit a separately saved default limit for new drafts. Show concrete obtainable quality choices instead of advertised-only or duplicate highest options.
-- Preserve portrait and landscape cover proportions in the GUI, use poster slots for Bangumi/Film, remove the redundant category caption, and center single-line input text with clearly muted placeholders.
+- Preserve portrait and landscape cover proportions in the GUI, use poster slots for Bangumi/Film, remove the redundant category caption, and center single-line input text with clearly muted hints.
 - Restrict the Windows recycle-bin adapter to its supported platform so Linux GUI workspace checks can compile.
 - Keep packaging-time diagnostic profiles in an independent system temporary directory, so Windows extended staging paths do not make the CLI doctor reject its private profile.
 - Ignore a null or non-numeric top-level play URL quality when matching returned-address evidence, falling back to the direct segment quality as the representation parser already does.
-- Fill a missing `support_formats` description from the same-ID accepted-quality description instead of exposing a placeholder label; richer per-format descriptions still win.
+- Fill a missing `support_formats` description from the same-ID accepted-quality description instead of showing a generic label; richer per-format descriptions still win.
 - Recheck the selected version under the installation lock to prevent stale updaters from activating an older payload; validate staged payloads against the candidate identity.
 - Isolate staged doctor checks from the developer working directory and DLL search path.
 - Keep canonical Windows executable paths when validating staged updates and starting installed payloads, so deeply nested directories do not fail at process creation. Retain complete package/native checks and preserve the old version before activation.
