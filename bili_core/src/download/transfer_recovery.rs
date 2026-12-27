@@ -1,7 +1,9 @@
 use super::*;
+use std::sync::Arc;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
+    sync::Notify,
 };
 
 fn locator(url: Url, expected_size: Option<u64>) -> ResolvedLocator {
@@ -16,6 +18,13 @@ fn locator(url: Url, expected_size: Option<u64>) -> ResolvedLocator {
 }
 
 async fn serve(responses: Vec<String>) -> (Url, tokio::task::JoinHandle<Vec<String>>) {
+    serve_after_progress(responses, None).await
+}
+
+async fn serve_after_progress(
+    responses: Vec<String>,
+    mut first_body: Option<Arc<Notify>>,
+) -> (Url, tokio::task::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move {
@@ -32,6 +41,11 @@ async fn serve(responses: Vec<String>) -> (Url, tokio::task::JoinHandle<Vec<Stri
             }
             requests.push(String::from_utf8_lossy(&request).into_owned());
             socket.write_all(response.as_bytes()).await.unwrap();
+            if let Some(progress) = first_body.take() {
+                tokio::time::timeout(Duration::from_secs(5), progress.notified())
+                    .await
+                    .expect("client did not consume the response prefix");
+            }
             socket.shutdown().await.unwrap();
         }
         requests
@@ -179,7 +193,7 @@ async fn cancelled_batch_debt_blocks_resumed_resource_before_receiving_more_byte
             budget: Some(&budget),
         },
         &policy,
-        move |bytes| {
+        move |(bytes, _)| {
             if bytes > 0 {
                 signal.cancel();
             }
@@ -237,6 +251,7 @@ async fn cancelled_batch_debt_blocks_resumed_resource_before_receiving_more_byte
 
 async fn run(url: Url, path: &Path, checkpoint: &mut ResourceCheckpoint) -> Result<()> {
     let client = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .unwrap();
@@ -580,24 +595,104 @@ async fn weak_validator_discards_partial_bytes_before_request() {
 }
 
 #[tokio::test]
-async fn short_body_never_advances_durable_checkpoint() {
-    let (url, server) = serve(vec![response(
-        "200 OK",
-        "Content-Length: 6\r\nETag: \"v1\"\r\n",
-        "abc",
-    )])
-    .await;
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("resource.bin");
-    let mut checkpoint = ResourceCheckpoint::default();
+async fn interrupted_body_reuses_only_a_proven_prefix_on_same_path() {
+    for (headers, body, manifest_total, total, retained) in [
+        (
+            "Content-Length: 6\r\nETag: \"v1\"\r\n",
+            "a",
+            None,
+            Some(6),
+            1,
+        ),
+        ("ETag: \"v1\"\r\n", "a", Some(6), Some(6), 1),
+        (
+            "Transfer-Encoding: chunked\r\nETag: \"v1\"\r\n",
+            "1\r\na\r\n",
+            None,
+            None,
+            1,
+        ),
+        (
+            "Transfer-Encoding: chunked\r\nETag: W/\"v1\"\r\n",
+            "1\r\na\r\n",
+            None,
+            None,
+            0,
+        ),
+    ] {
+        let prefix_written = Arc::new(Notify::new());
+        let retry = if retained > 0 {
+            response(
+                "206 Partial Content",
+                "Content-Length: 5\r\nContent-Range: bytes 1-5/6\r\nETag: \"v1\"\r\n",
+                "bcdef",
+            )
+        } else {
+            response("200 OK", "Content-Length: 6\r\n", "abcdef")
+        };
+        let (url, server) = serve_after_progress(
+            vec![response("200 OK", headers, body), retry],
+            Some(prefix_written.clone()),
+        )
+        .await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("resource.bin");
+        let mut checkpoint = ResourceCheckpoint::default();
+        let error = transfer(
+            &client,
+            &locator(url.clone(), manifest_total),
+            &path,
+            &mut checkpoint,
+            TransferOptions {
+                cancel: &CancellationToken::new(),
+                rate_limit: None,
+                budget: None,
+            },
+            &RetryPolicy {
+                attempts: 1,
+                base_delay: Duration::ZERO,
+            },
+            move |(bytes, _)| {
+                if bytes > 0 {
+                    prefix_written.notify_one();
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::RetryExhausted);
+        let mut checkpoint = load_checkpoint(&path).unwrap();
+        assert_eq!(checkpoint.durable_bytes, retained as u64);
+        assert_eq!(checkpoint.expected_total, total);
+        assert!(!checkpoint.complete);
+        let prefix = &b"a"[..retained];
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), prefix);
+        assert_eq!(checkpoint.sha256, Some(digest(prefix)));
 
-    let error = run(url, &path, &mut checkpoint).await.unwrap_err();
-
-    assert_eq!(error.code, ErrorCode::RetryExhausted);
-    assert_eq!(checkpoint.durable_bytes, 0);
-    assert!(!checkpoint.complete);
-    assert_eq!(tokio::fs::metadata(path).await.unwrap().len(), 0);
-    server.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), run(url, &path, &mut checkpoint))
+            .await
+            .unwrap()
+            .unwrap();
+        let requests = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(requests.len(), 2);
+        let retry = requests[1].to_ascii_lowercase();
+        assert_eq!(retry.contains("\r\nrange: bytes=1-\r\n"), retained > 0);
+        assert_eq!(retry.contains("\r\nif-range: \"v1\"\r\n"), retained > 0);
+        assert_eq!(tokio::fs::read(&path).await.unwrap(), b"abcdef");
+        let completed = load_checkpoint(&path).unwrap();
+        assert!(completed.complete);
+        assert_eq!(completed.durable_bytes, 6);
+        assert_eq!(completed.expected_total, Some(6));
+        assert_eq!(completed.sha256, Some(digest(b"abcdef")));
+    }
 }
 
 #[test]
@@ -651,7 +746,11 @@ async fn cancellation_during_rate_limit_flushes_latest_bytes() {
                 attempts: 1,
                 base_delay: Duration::ZERO,
             },
-            move |_| progress_cancel.cancel(),
+            move |(bytes, _)| {
+                if bytes > 0 {
+                    progress_cancel.cancel();
+                }
+            },
         )
         .await;
 

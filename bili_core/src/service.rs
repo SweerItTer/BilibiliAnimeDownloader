@@ -26,7 +26,7 @@ enum Command {
     Clean(CleanupRequest, Reply<CleanupReport>),
     Shutdown(StopMode, Reply<ShutdownReport>),
     Update(JobId, Update, Reply<()>),
-    Progress(JobId, u64),
+    Progress(JobId, (u64, Option<u64>)),
     OutputInfo(JobId, Reply<OutputInfo>),
     RemoveJobs(Vec<JobId>, RemoveMode, Reply<RemovalReport>),
     RetargetProfile(JobId, Option<String>, Reply<()>),
@@ -959,15 +959,17 @@ impl Reducer {
                 let result = self.update(id, update);
                 let _ = reply.send(result);
             }
-            Command::Progress(id, bytes) => {
+            Command::Progress(id, (bytes, total)) => {
                 if self.failure.is_none() {
                     if let Ok(i) = self.index(id) {
-                        if self.records[i].snapshot.downloaded == bytes {
+                        let snapshot = &mut self.records[i].snapshot;
+                        if snapshot.downloaded == bytes && snapshot.total == total {
                             return;
                         }
                         self.revision = self.revision.saturating_add(1);
-                        self.records[i].snapshot.downloaded = bytes;
-                        self.records[i].snapshot.revision = self.revision;
+                        snapshot.downloaded = bytes;
+                        snapshot.total = total;
+                        snapshot.revision = self.revision;
                         self.publish();
                         let _ = self.events.send(CoreEvent {
                             sequence: self.revision,
@@ -1507,6 +1509,17 @@ impl Reducer {
         }
     }
 }
+
+fn add_progress(
+    (bytes, total): (u64, Option<u64>),
+    (other_bytes, other_total): (u64, Option<u64>),
+) -> (u64, Option<u64>) {
+    (
+        bytes.saturating_add(other_bytes),
+        total.zip(other_total).and_then(|(a, b)| a.checked_add(b)),
+    )
+}
+
 struct Worker {
     record: JobRecord,
     journal: Arc<Journal>,
@@ -1839,17 +1852,17 @@ impl Worker {
             ));
         }
         let mut paths = Vec::new();
-        let mut total = 0u64;
+        let mut progress = (0, Some(0));
         for resource in &self.record.resources {
             let path = self.journal.owned_file(self.id(), &resource.name)?;
             let Some(bytes) = crate::download::completed_resource(&path, &self.cancel).await?
             else {
                 return Ok(None);
             };
-            total = total.saturating_add(bytes);
+            progress = add_progress(progress, (bytes, Some(bytes)));
             paths.push(path);
         }
-        self.report_progress(total).await?;
+        self.report_progress(progress).await?;
         Ok(Some(paths))
     }
 
@@ -1877,19 +1890,52 @@ impl Worker {
         // Later resources can already have retained bytes when an earlier one
         // is revisited. Count only reconciled contributions, including those
         // later resources, rather than rebuilding a completed prefix from zero.
-        let mut contributions: Vec<u64> = resources
+        let mut contributions: Vec<_> = resources
             .iter()
-            .map(crate::download::PreparedResource::retained_bytes)
+            .zip(locators)
+            .map(|(resource, locator)| resource.retained_progress(locator))
             .collect();
-        self.report_progress(contributions.iter().copied().fold(0, u64::saturating_add))
-            .await?;
+        self.report_progress(
+            contributions
+                .iter()
+                .copied()
+                .fold((0, Some(0)), add_progress),
+        )
+        .await?;
+        if let ([_, audio], [video_progress, audio_progress]) =
+            (locators, contributions.as_mut_slice())
+        {
+            if plan.topology == StreamTopology::Dash
+                && plan.audio.is_some()
+                && audio_progress.1.is_none()
+            {
+                // The later audio size makes the sequential video transfer
+                // determinate as soon as its own GET headers arrive.
+                let size = tokio::select! {
+                    _ = self.cancel.cancelled() => {
+                        return Err(CoreError::new(ErrorCode::Cancelled, "download cancelled"));
+                    }
+                    result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                        let _permit = self.connections.acquire().await.ok()?;
+                        crate::download::probe_resource_size(&self.client, audio).await
+                    }) => result.ok().flatten(),
+                };
+                if let Some(size) = size.filter(|&size| size > 0 && size >= audio_progress.0) {
+                    audio_progress.1 = Some(size);
+                    if video_progress.1.is_some() {
+                        self.report_progress(add_progress(*video_progress, *audio_progress))
+                            .await?;
+                    }
+                }
+            }
+        }
         for (index, (locator, resource)) in locators.iter().zip(&mut resources).enumerate() {
             let base = contributions
                 .iter()
                 .enumerate()
                 .filter(|(other, _)| *other != index)
-                .map(|(_, bytes)| *bytes)
-                .fold(0, u64::saturating_add);
+                .map(|(_, &progress)| progress)
+                .fold((0, Some(0)), add_progress);
             let mut attempt = 0;
             loop {
                 let fresh;
@@ -1926,15 +1972,15 @@ impl Worker {
                             budget: self.budget.as_deref(),
                         },
                         &self.config.retry,
-                        move |bytes| {
-                            let _ =
-                                sender.try_send(Command::Progress(id, base.saturating_add(bytes)));
+                        move |progress| {
+                            let _ = sender
+                                .try_send(Command::Progress(id, add_progress(base, progress)));
                         },
                     )
                     .await;
                 drop(permit);
-                contributions[index] = resource.retained_bytes();
-                self.report_progress(base.saturating_add(contributions[index]))
+                contributions[index] = resource.retained_progress(current);
+                self.report_progress(add_progress(base, contributions[index]))
                     .await?;
                 match result {
                     Ok(()) => break,
@@ -1952,9 +1998,9 @@ impl Worker {
         drop(resources);
         Ok(paths)
     }
-    async fn report_progress(&self, bytes: u64) -> Result<()> {
+    async fn report_progress(&self, progress: (u64, Option<u64>)) -> Result<()> {
         self.commands
-            .send(Command::Progress(self.id(), bytes))
+            .send(Command::Progress(self.id(), progress))
             .await
             .map_err(|_| CoreError::new(ErrorCode::Shutdown, "job reducer unavailable"))
     }
@@ -2259,6 +2305,7 @@ mod lifecycle_tests {
                 })));
         }
         assert_eq!(completed.downloaded, size);
+        assert_eq!(completed.total, Some(size));
         assert!(destination.is_file());
         assert_eq!(
             state::file_digest_cancel(&input, &CancellationToken::new())
@@ -2476,7 +2523,7 @@ mod lifecycle_tests {
         let sent = core
             .inner
             .commands
-            .send(Command::Progress(id, 16_384))
+            .send(Command::Progress(id, (16_384, None)))
             .await;
         let changed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
@@ -2496,6 +2543,26 @@ mod lifecycle_tests {
         })
         .await;
         let event = tokio::time::timeout(std::time::Duration::from_secs(10), events.recv()).await;
+        let total_sent = core
+            .inner
+            .commands
+            .send(Command::Progress(id, (16_384, Some(32_768))))
+            .await;
+        let with_total = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            progress
+                .wait_for(|snapshot| {
+                    snapshot
+                        .jobs
+                        .iter()
+                        .any(|job| job.id == id && job.total == Some(32_768))
+                })
+                .await
+                .ok()
+                .and_then(|snapshot| snapshot.jobs.iter().find(|job| job.id == id).cloned())
+        })
+        .await;
+        let total_event =
+            tokio::time::timeout(std::time::Duration::from_secs(10), events.recv()).await;
         let durable_after = Journal::open(&config.state_dir, StateMode::ReadOnly)
             .and_then(|journal| journal.load());
         let shutdown = core.shutdown(StopMode::Pause);
@@ -2527,6 +2594,7 @@ mod lifecycle_tests {
         release.wait();
         let result = shutdown.await;
         sent.unwrap();
+        total_sent.unwrap();
         let before = before.unwrap();
         let changed = changed.unwrap().unwrap();
         let event = event.unwrap().unwrap();
@@ -2536,6 +2604,10 @@ mod lifecycle_tests {
         assert_eq!(event.phase, Some(changed.phase));
         assert!(changed.revision > before.revision);
         assert!(!Arc::ptr_eq(&before, &changed));
+        let with_total = with_total.unwrap().unwrap();
+        assert_eq!(with_total.downloaded, changed.downloaded);
+        assert!(with_total.revision > changed.revision);
+        assert_eq!(total_event.unwrap().unwrap().sequence, with_total.revision);
         assert!(!matches!(
             changed.phase,
             JobPhase::Completed | JobPhase::Failed

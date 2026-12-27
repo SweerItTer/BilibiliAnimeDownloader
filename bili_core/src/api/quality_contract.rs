@@ -313,7 +313,7 @@ fn all_direct_segments_keep_order_and_locators_redact_signed_urls() {
     let catalog = parse_catalog(part(), &payload).unwrap();
     let video = catalog.representations.iter().find(|r| !r.audio).unwrap();
     assert_eq!(video.codec, "unknown");
-    let locators = parse_locators(&part(), video, None, &payload).unwrap();
+    let locators = parse_locators(&part(), video, None, &payload, true).unwrap();
     assert_eq!(locators.len(), 2);
     assert!(locators[0].url.path().ends_with("first"));
     assert!(locators[1].url.path().ends_with("second"));
@@ -385,7 +385,7 @@ fn selected_dash_representations_use_allowed_same_stream_backups() {
     assert_eq!(video.id, 127);
     assert_eq!(audio.as_ref().unwrap().id, 30280);
 
-    let locators = parse_locators(&part(), &video, audio.as_ref(), &payload).unwrap();
+    let locators = parse_locators(&part(), &video, audio.as_ref(), &payload, true).unwrap();
     assert_eq!(locators.len(), 2);
     assert_eq!(
         locators
@@ -429,7 +429,7 @@ fn every_direct_segment_uses_an_allowed_backup_without_widening_hosts() {
     });
     let catalog = parse_catalog(part(), &payload).unwrap();
     let video = catalog.representations.iter().find(|r| !r.audio).unwrap();
-    let locators = parse_locators(&part(), video, None, &payload).unwrap();
+    let locators = parse_locators(&part(), video, None, &payload, true).unwrap();
     assert_eq!(
         locators
             .iter()
@@ -473,6 +473,7 @@ fn dash_segments_select_allowed_backups_independently() {
                     "id": 30280,
                     "codecs": "aac",
                     "bandwidth": 128000,
+                    "size": 30,
                     "baseUrl": "https://a.bilivideo.com/audio"
                 }]
             }
@@ -481,7 +482,7 @@ fn dash_segments_select_allowed_backups_independently() {
     let catalog = parse_catalog(part(), &payload).unwrap();
     let video = catalog.representations.iter().find(|r| !r.audio).unwrap();
     let audio = catalog.representations.iter().find(|r| r.audio).unwrap();
-    let locators = parse_locators(&part(), video, Some(audio), &payload).unwrap();
+    let locators = parse_locators(&part(), video, Some(audio), &payload, true).unwrap();
     assert_eq!(
         locators
             .iter()
@@ -491,6 +492,11 @@ fn dash_segments_select_allowed_backups_independently() {
     );
     assert_eq!(
         locators.iter().map(|l| l.expected_size).collect::<Vec<_>>(),
+        vec![Some(10), Some(20), Some(30)]
+    );
+    let planned = parse_locators(&part(), video, Some(audio), &payload, false).unwrap();
+    assert_eq!(
+        planned.iter().map(|l| l.expected_size).collect::<Vec<_>>(),
         vec![Some(10), Some(20), None]
     );
     assert_eq!(
@@ -540,7 +546,7 @@ fn untrusted_backup_candidates_do_not_expand_the_stream_policy() {
         let catalog = parse_catalog(part(), &payload).unwrap();
         let (video, _) = catalog.select(&selection(part())).unwrap();
         assert_eq!(video.id, 127);
-        assert!(parse_locators(&part(), &video, None, &payload).is_err());
+        assert!(parse_locators(&part(), &video, None, &payload, true).is_err());
     }
 }
 
@@ -550,7 +556,7 @@ fn dash_locators_are_video_then_audio_and_preserve_segments() {
     let catalog = parse_catalog(part(), &payload).unwrap();
     let video = catalog.representations.iter().find(|r| !r.audio).unwrap();
     let audio = catalog.representations.iter().find(|r| r.audio).unwrap();
-    let locators = parse_locators(&part(), video, Some(audio), &payload).unwrap();
+    let locators = parse_locators(&part(), video, Some(audio), &payload, true).unwrap();
     assert_eq!(
         locators.iter().map(|l| l.url.path()).collect::<Vec<_>>(),
         vec!["/v0", "/v1", "/a0"]

@@ -520,7 +520,7 @@ impl Api {
             }
             audio = None;
         }
-        let locators = parse_locators(&selection.part, &video, audio.as_ref(), &raw)?;
+        let locators = parse_locators(&selection.part, &video, audio.as_ref(), &raw, false)?;
         let topology = if dash_video.is_some() {
             StreamTopology::Dash
         } else if raw_durl_count(&raw) > 1 {
@@ -584,7 +584,7 @@ impl Api {
                 ));
             }
         }
-        let locators = parse_locators(&plan.part, &plan.video, plan.audio.as_ref(), &raw)?;
+        let locators = parse_locators(&plan.part, &plan.video, plan.audio.as_ref(), &raw, true)?;
         Ok(locators)
     }
 
@@ -1836,12 +1836,13 @@ fn parse_locators(
     video: &RepresentationKey,
     audio: Option<&RepresentationKey>,
     raw: &Value,
+    for_transfer: bool,
 ) -> Result<Vec<ResolvedLocator>> {
     let play = play_info(raw);
     let info = play.get("video_info").unwrap_or(play);
     let mut out = Vec::new();
     if let Some(stream) = dash_video_stream(part, video, raw) {
-        append_stream_locators(&mut out, stream, part, video)?;
+        append_stream_locators(&mut out, stream, part, video, for_transfer)?;
         if let Some(audio) = audio {
             let dash = info.get("dash").ok_or_else(|| {
                 CoreError::new(
@@ -1858,7 +1859,7 @@ fn parse_locators(
                         "selected audio stream changed",
                     )
                 })?;
-            append_stream_locators(&mut out, stream, part, audio)?;
+            append_stream_locators(&mut out, stream, part, audio, for_transfer)?;
         }
     } else if let Some(durls) = info.get("durl").and_then(Value::as_array) {
         if video.id != video.quality as u64 || audio.is_some() {
@@ -1898,6 +1899,7 @@ fn append_stream_locators(
     stream: &Value,
     part: &PartRef,
     key: &RepresentationKey,
+    for_transfer: bool,
 ) -> Result<()> {
     let urls = stream.get("segments").and_then(Value::as_array);
     if let Some(urls) = urls {
@@ -1915,7 +1917,13 @@ fn append_stream_locators(
         }
     } else {
         let url = stream_url(stream)?.ok_or_else(|| invalid("DASH stream URL missing"))?;
-        let resolved = locator(url, part, key, None, stream_duration_ms(stream), 0)?;
+        // Whole-track DASH sizes aid transfer without changing the persisted plan identity.
+        let size = if for_transfer {
+            stream.get("size").and_then(Value::as_u64)
+        } else {
+            None
+        };
+        let resolved = locator(url, part, key, size, stream_duration_ms(stream), 0)?;
         out.push(resolved);
     }
     Ok(())

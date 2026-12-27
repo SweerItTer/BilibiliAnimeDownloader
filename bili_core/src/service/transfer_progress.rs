@@ -92,8 +92,8 @@ fn worker(
 }
 
 struct TransferRun {
-    progress: Vec<u64>,
-    request: String,
+    progress: Vec<(u64, Option<u64>)>,
+    requests: Vec<String>,
     files: Vec<Vec<u8>>,
     checkpoints: Vec<ResourceCheckpoint>,
 }
@@ -104,30 +104,49 @@ async fn run_transfer(
     status: &str,
     headers: &str,
     body: &str,
+    head: Option<(&str, &str)>,
 ) -> TransferRun {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let response = format!("HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n{body}");
+    let head_response = head.map(|(status, headers)| {
+        format!("HTTP/1.1 {status}\r\n{headers}Connection: close\r\n\r\n")
+    });
     let server = tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut byte = [0];
-        while !request.ends_with(b"\r\n\r\n") {
-            socket.read_exact(&mut byte).await.unwrap();
-            request.push(byte[0]);
+        let mut requests = Vec::new();
+        for response in head_response.into_iter().chain(std::iter::once(response)) {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") {
+                socket.read_exact(&mut byte).await.unwrap();
+                request.push(byte[0]);
+            }
+            socket.write_all(response.as_bytes()).await.unwrap();
+            socket.shutdown().await.unwrap();
+            requests.push(String::from_utf8(request).unwrap().to_ascii_lowercase());
         }
-        socket.write_all(response.as_bytes()).await.unwrap();
-        socket.shutdown().await.unwrap();
-        String::from_utf8(request).unwrap().to_ascii_lowercase()
+        requests
     });
     let root = tempfile::tempdir().unwrap();
-    let (worker, plan, mut receiver) = worker(root.path(), second_bytes, second_checkpoint);
+    let (worker, mut plan, mut receiver) = worker(root.path(), second_bytes, second_checkpoint);
+    if head.is_some() {
+        plan.topology = StreamTopology::Dash;
+        plan.audio = Some(RepresentationKey {
+            id: 30280,
+            codec: "mp4a".into(),
+            audio: true,
+            width: None,
+            height: None,
+            ..plan.video.clone()
+        });
+    }
     let locators: Vec<_> = (0..2)
         .map(|index| ResolvedLocator {
             url: Url::parse(&format!("http://{address}/resource-{index}")).unwrap(),
             referer: "https://www.bilibili.com/".into(),
             identity: format!("test resource {index}"),
-            expected_size: Some(if index == 0 { 3 } else { 6 }),
+            expected_size: None,
             duration_ms: None,
             allowed_origins: Vec::new(),
         })
@@ -139,23 +158,23 @@ async fn run_transfer(
     .await
     .expect("worker transfer timed out")
     .unwrap();
-    let request = tokio::time::timeout(Duration::from_secs(5), server)
+    let requests = tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .expect("resource server timed out")
         .unwrap();
     let mut progress = Vec::new();
     while let Ok(command) = receiver.try_recv() {
         match command {
-            Command::Progress(id, bytes) => {
+            Command::Progress(id, contribution) => {
                 assert_eq!(id, worker.id());
-                progress.push(bytes);
+                progress.push(contribution);
             }
             _ => panic!("unexpected command from the resource transfer loop"),
         }
     }
     TransferRun {
         progress,
-        request,
+        requests,
         files: paths
             .iter()
             .map(|path| std::fs::read(path).unwrap())
@@ -169,16 +188,17 @@ async fn run_transfer(
 
 fn assert_completed(run: &TransferRun) {
     assert_eq!(run.files, [b"abc".to_vec(), b"abcdef".to_vec()]);
-    assert_eq!(run.progress.last(), Some(&9));
+    assert_eq!(run.progress.last(), Some(&(9, Some(9))));
     for (checkpoint, bytes) in run.checkpoints.iter().zip(&run.files) {
         assert!(checkpoint.complete);
         assert_eq!(checkpoint.durable_bytes, bytes.len() as u64);
+        assert_eq!(checkpoint.expected_total, Some(bytes.len() as u64));
         assert_eq!(
             checkpoint.sha256,
             Some(format!("{:x}", Sha256::digest(bytes)))
         );
     }
-    assert!(run.request.starts_with("get /resource-1 "));
+    assert!(run.requests.last().unwrap().starts_with("get /resource-1 "));
 }
 
 #[tokio::test]
@@ -189,13 +209,17 @@ async fn resume_retains_later_partial_resource_in_aggregate_progress() {
         "206 Partial Content",
         "Content-Length: 3\r\nContent-Range: bytes 3-5/6\r\nETag: \"v1\"\r\n",
         "def",
+        None,
     )
     .await;
 
-    assert_eq!(run.progress.first(), Some(&6));
-    assert!(run.progress.iter().all(|bytes| *bytes >= 6));
-    assert!(run.request.contains("\r\nrange: bytes=3-\r\n"));
-    assert!(run.request.contains("\r\nif-range: \"v1\"\r\n"));
+    assert_eq!(run.progress.first(), Some(&(6, Some(9))));
+    assert!(run
+        .progress
+        .iter()
+        .all(|&(bytes, total)| bytes >= 6 && total == Some(9)));
+    assert!(run.requests[0].contains("\r\nrange: bytes=3-\r\n"));
+    assert!(run.requests[0].contains("\r\nif-range: \"v1\"\r\n"));
     assert_completed(&run);
 }
 
@@ -207,12 +231,17 @@ async fn invalid_checkpoint_contributes_no_retained_progress() {
         "200 OK",
         "Content-Length: 6\r\nETag: \"v1\"\r\n",
         "abcdef",
+        None,
     )
     .await;
 
-    assert_eq!(run.progress.first(), Some(&3));
-    assert!(!run.request.contains("\r\nrange:"));
-    assert!(!run.request.contains("\r\nif-range:"));
+    assert_eq!(run.progress.first(), Some(&(3, None)));
+    assert!(run
+        .progress
+        .windows(2)
+        .any(|pair| pair == [(3, None), (3, Some(9))]));
+    assert!(!run.requests[0].contains("\r\nrange:"));
+    assert!(!run.requests[0].contains("\r\nif-range:"));
     assert_completed(&run);
 }
 
@@ -222,16 +251,55 @@ async fn ignored_range_reports_only_the_invalidated_resource_reset() {
         b"abc",
         checkpoint(b"abc", 6, false),
         "200 OK",
-        "Content-Length: 6\r\nETag: \"v2\"\r\n",
+        "ETag: \"v2\"\r\n",
         "abcdef",
+        None,
     )
     .await;
 
-    assert_eq!(run.progress.first(), Some(&6));
-    assert!(run.progress.windows(2).any(|pair| pair == [6, 3]));
-    assert!(run.request.contains("\r\nrange: bytes=3-\r\n"));
-    assert!(run.request.contains("\r\nif-range: \"v1\"\r\n"));
+    assert_eq!(run.progress.first(), Some(&(6, Some(9))));
+    assert!(run
+        .progress
+        .windows(2)
+        .any(|pair| pair == [(6, Some(9)), (3, None)]));
+    assert!(run
+        .progress
+        .windows(2)
+        .any(|pair| pair == [(9, None), (9, Some(9))]));
+    assert!(run.requests[0].contains("\r\nrange: bytes=3-\r\n"));
+    assert!(run.requests[0].contains("\r\nif-range: \"v1\"\r\n"));
     assert_completed(&run);
+}
+
+#[tokio::test]
+async fn dash_audio_head_projects_only_a_successful_header_until_get() {
+    for (status, accepted) in [("200 OK", true), ("405 Method Not Allowed", false)] {
+        let run = run_transfer(
+            b"",
+            ResourceCheckpoint::default(),
+            "200 OK",
+            "Content-Length: 6\r\n",
+            "abcdef",
+            Some((status, "Content-Length: 12\r\n")),
+        )
+        .await;
+        assert_eq!(run.requests.len(), 2);
+        let head = &run.requests[0];
+        assert!(head.starts_with("head /resource-1 "));
+        assert!(head.contains("\r\naccept-encoding: identity\r\n"));
+        assert!(head.contains("\r\nreferer: https://www.bilibili.com/\r\n"));
+        assert!(!head.contains("\r\nrange:"));
+        assert_eq!(run.progress.first(), Some(&(3, None)));
+        if accepted {
+            assert!(run
+                .progress
+                .windows(2)
+                .any(|pair| pair == [(3, Some(15)), (3, Some(9))]));
+        } else {
+            assert!(run.progress.iter().all(|&(_, total)| total != Some(15)));
+        }
+        assert_completed(&run);
+    }
 }
 
 #[tokio::test]
