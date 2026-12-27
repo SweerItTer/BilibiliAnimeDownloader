@@ -167,7 +167,8 @@ jobs:
         with:
           path: target/native-replacement/${{ matrix.target }}
           key: native-replacement-${{ runner.os }}-${{ matrix.target }}-${{ matrix.cache_identity }}-${{ hashFiles('scripts/native-lock.json', 'scripts/build_ffmpeg.py') }}
-      - name: Cache Cargo build products
+      - name: Cache Cargo build products (Linux)
+        if: runner.os == 'Linux'
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: ". -> target/${{ matrix.target }}"
@@ -180,6 +181,16 @@ jobs:
           shared-key: rust-${{ matrix.target }}-${{ matrix.cache_identity }}-${{ hashFiles('scripts/native-lock.json', 'scripts/build_ffmpeg.py', 'bili_core/build.rs', 'scripts/verify_core_linkage.py', 'scripts/sdk_consumer/Cargo.toml') }}
           env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VCToolsVersion WindowsSDKVersion"
           # Pull-request caches are scoped to that PR's merge ref, not to main or release tags.
+          cache-on-failure: ${{ github.event_name == 'pull_request' }}
+          save-if: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch) }}
+      - name: Cache Cargo registry sources (Windows)
+        if: runner.os == 'Windows'
+        uses: Swatinem/rust-cache@v2
+        with:
+          # The Windows runner spent 28 minutes extracting compiled dependency caches.
+          prefix-key: v1-rust-registry-only
+          cache-targets: false
+          cache-bin: false
           cache-on-failure: ${{ github.event_name == 'pull_request' }}
           save-if: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch) }}
       - name: Build pinned native libraries (Linux)
