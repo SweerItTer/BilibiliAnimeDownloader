@@ -1,23 +1,17 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
-mod app;
 mod backend;
-mod background;
-mod covers;
-mod detail;
-mod download_config;
-mod download_panel;
 mod isolation;
-mod login;
+mod native;
 mod prefs;
-mod render_diagnostics;
-mod search;
-mod theme;
 mod update;
-mod verification;
-mod window;
 
 use bili_core::{CoreConfig, CoreError, ErrorCode};
+use gpui::{
+    px, size, AppContext, Application, TitlebarOptions, WindowBounds, WindowDecorations,
+    WindowOptions,
+};
+use gpui_component::Root;
 use prefs::GuiPrefs;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -124,18 +118,6 @@ fn configuration(
     Ok(config)
 }
 
-fn window_icon() -> Option<egui::IconData> {
-    let image = image::load_from_memory(include_bytes!("../assets/icon-256.png"))
-        .ok()?
-        .into_rgba8();
-    let (width, height) = image.dimensions();
-    Some(egui::IconData {
-        rgba: image.into_raw(),
-        width,
-        height,
-    })
-}
-
 fn main() {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let (state_dir, profile_dir) = match launch_request(&arguments) {
@@ -216,8 +198,6 @@ fn main() {
         .as_ref()
         .map(|c| c.state_dir.clone())
         .unwrap_or_default();
-    let fonts = theme::system_fonts();
-    let font_missing = fonts.is_none();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build();
@@ -237,40 +217,50 @@ fn main() {
         _ => (update::UpdateState::default(), None),
     };
     let (restart_tx, restart_rx) = std::sync::mpsc::channel();
-    // The single-slot handoff keeps ownership in main, including native window
-    // creation errors. Neither paint nor on_exit waits on asynchronous work.
+    // The window owns the bridge, while main keeps the worker join handle.
     let (owner_tx, owner_rx) = std::sync::mpsc::sync_channel(1);
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1180.0, 800.0])
-        .with_min_inner_size([900.0, 640.0])
-        .with_decorations(false)
-        .with_title(window::WINDOW_TITLE);
-    if let Some(icon) = window_icon() {
-        viewport = viewport.with_icon(icon);
-    }
-    let options = eframe::NativeOptions {
-        viewport,
-        ..Default::default()
-    };
-    let result = eframe::run_native(
-        "Bili",
-        options,
-        Box::new(move |cc| {
-            render_diagnostics::report_renderer(cc);
-            theme::install(&cc.egui_ctx, fonts);
-            prefs.apply(&cc.egui_ctx);
+    Application::new().run(move |cx| {
+        gpui_component::set_locale("zh-CN");
+        gpui_component::init(cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(size(px(1180.), px(800.)), cx)),
+            window_min_size: Some(size(px(900.), px(640.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("BiliDL".into()),
+                appears_transparent: true,
+                ..Default::default()
+            }),
+            window_decorations: Some(WindowDecorations::Client),
+            ..Default::default()
+        };
+        if let Err(error) = cx.open_window(options, move |window, cx| {
             let bridge = handle.map(|handle| {
-                let (bridge, owner) = backend::Bridge::start(config, &handle, cc.egui_ctx.clone());
+                let (bridge, owner) = backend::Bridge::start(config, &handle);
                 let _ = owner_tx.send(owner);
                 bridge
             });
-            let mut app = app::App::new(bridge, output, state, font_missing, startup_error, prefs);
-            app.attach_updates(updates, restart_tx);
-            Ok(Box::new(app))
-        }),
-    );
+            let app = cx.new(|cx| {
+                native::App::new(
+                    bridge,
+                    output,
+                    state,
+                    prefs,
+                    updates,
+                    restart_tx,
+                    startup_error,
+                    window,
+                    cx,
+                )
+            });
+            let layers = cx.new(|_| native::Layers(app));
+            cx.new(|cx| Root::new(layers, window, cx))
+        }) {
+            eprintln!("Unable to open native Bili window: {error}");
+            cx.quit();
+        }
+    });
     if let Some(runtime) = runtime {
-        if let Ok(owner) = owner_rx.recv() {
+        if let Ok(owner) = owner_rx.try_recv() {
             // The native event loop has ended; all application-owned work is
             // cancelled/paused and joined before the one runtime is dropped.
             runtime.block_on(owner.finish());
@@ -279,9 +269,6 @@ fn main() {
             runtime.block_on(owner.finish());
         }
         drop(runtime);
-    }
-    if let Err(error) = result {
-        eprintln!("Unable to open native Bili window: {error}");
     }
     if let Ok(entry) = restart_rx.try_recv() {
         let entry = std::fs::canonicalize(entry);

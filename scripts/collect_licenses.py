@@ -14,12 +14,12 @@ import tempfile
 
 import tarfile
 import tomllib
-import webview2_notices
+
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY_PREFIX = "registry+https://github.com/rust-lang/crates.io-index"
 LICENSE_IDS = frozenset({
     "0BSD", "Apache-2.0", "Artistic-2.0", "BSD-2-Clause", "BSD-3-Clause",
-    "BSL-1.0", "CDLA-Permissive-2.0", "ISC", "MIT", "MPL-2.0", "OpenSSL",
+    "BSL-1.0", "CC0-1.0", "CDLA-Permissive-2.0", "ISC", "MIT", "MPL-2.0", "OpenSSL",
     "Unicode-3.0", "Unicode-DFS-2016", "Unlicense", "WTFPL", "Zlib",
 })
 LICENSE_FILES = {"license", "copying", "notice", "unlicense", "copyright"}
@@ -403,9 +403,6 @@ def collect(args):
                                 f"Cargo registry archive {path.relative_to(crate_root).as_posix()}",
                                 verified_texts[path]) for path in texts],
         })
-    for package in packages:
-        if package["name"] == "webview2-com-sys":
-            records.append(webview2_notices.collect(package, args.target, output_root))
     if args.rust_runtime:
         sysroot, license_dir = runtime_root(args.target)
         doc_root = sysroot / "share/doc/rust"

@@ -1,0 +1,1560 @@
+use super::{
+    widgets::{action_button, heading, Palette},
+    App, Page,
+};
+use crate::{
+    backend::{Operation, Outcome},
+    prefs::{
+        sanitize_download_rate, AppearanceMode, BackgroundScope, GuiPrefs, StartPage,
+        UpdateChannel, THEMES,
+    },
+    update::{self, Status},
+};
+use bili_core::{
+    auth::{ProfileValidity, QrStatus},
+    AuthSnapshot,
+};
+use gpui::{
+    div, img, prelude::*, px, relative, AnyElement, Context, Div, ElementId, Entity, ObjectFit,
+    PathPromptOptions, RenderImage, SharedString, Window,
+};
+use gpui_component::input::{Input, InputState};
+use image::{imageops, RgbaImage};
+use std::{
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const UNCROPPED: [f32; 4] = [0., 0., 1., 1.];
+
+#[derive(Clone, PartialEq)]
+struct BackgroundKey {
+    path: PathBuf,
+    crop: [f32; 4],
+    blur: f32,
+    brightness: f32,
+}
+
+struct BackgroundImages {
+    source: Arc<RgbaImage>,
+    preview: Arc<RenderImage>,
+    painted: Arc<RenderImage>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AccountAction {
+    Login,
+    Select,
+    Logout,
+    Restore,
+}
+
+pub(super) struct PreferencesView {
+    output: Entity<InputState>,
+    rate: Entity<InputState>,
+    inputs_initialized: bool,
+    scale: Option<f32>,
+    section: usize,
+    crop: Option<[f32; 4]>,
+    background_loading: bool,
+    background_key: Option<BackgroundKey>,
+    background_images: Option<BackgroundImages>,
+    background_error: Option<String>,
+    adding: bool,
+    remember: bool,
+    confirm_logout: bool,
+    action: Option<AccountAction>,
+    cancelling: bool,
+    qr: Option<Arc<RenderImage>>,
+    qr_status: Option<QrStatus>,
+    deadline: Option<Instant>,
+}
+
+impl PreferencesView {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<App>) -> Self {
+        Self {
+            output: cx.new(|cx| InputState::new(window, cx).placeholder("输入绝对路径")),
+            rate: cx.new(|cx| InputState::new(window, cx).placeholder("MiB/s")),
+            inputs_initialized: false,
+            scale: None,
+            section: 0,
+            crop: None,
+            background_loading: false,
+            background_key: None,
+            background_images: None,
+            background_error: None,
+            adding: false,
+            remember: false,
+            confirm_logout: false,
+            action: None,
+            cancelling: false,
+            qr: None,
+            qr_status: None,
+            deadline: None,
+        }
+    }
+
+    pub(super) fn background(
+        &mut self,
+        prefs: &GuiPrefs,
+        cx: &mut Context<App>,
+    ) -> Option<Arc<RenderImage>> {
+        let Some(path) = &prefs.background else {
+            self.background_key = None;
+            self.background_images = None;
+            self.background_error = None;
+            return None;
+        };
+        let key = BackgroundKey {
+            path: path.clone(),
+            crop: prefs.crop,
+            blur: prefs.blur,
+            brightness: prefs.background_brightness,
+        };
+        let same_file = self
+            .background_key
+            .as_ref()
+            .is_some_and(|old| old.path == *path);
+        if !self.background_loading && self.background_key.as_ref() != Some(&key) {
+            self.background_loading = true;
+            let cached = self
+                .background_images
+                .as_ref()
+                .filter(|_| same_file)
+                .map(|images| (images.source.clone(), images.preview.clone()));
+            let executor = cx.background_executor().clone();
+            cx.spawn(async move |app, cx| {
+                let (key, result) = executor
+                    .spawn(async move {
+                        let result = load_background(&key, cached);
+                        (key, result)
+                    })
+                    .await;
+                let _ = app.update(cx, |app, cx| {
+                    let state = &mut app.settings;
+                    state.background_loading = false;
+                    if app.prefs.background.as_ref() == Some(&key.path) {
+                        state.background_key = Some(key);
+                        match result {
+                            Ok(images) => {
+                                state.background_images = Some(images);
+                                state.background_error = None;
+                            }
+                            Err(error) => {
+                                state.background_images = None;
+                                state.background_error = Some(error);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        self.background_images
+            .as_ref()
+            .filter(|_| same_file)
+            .map(|images| images.painted.clone())
+    }
+
+    fn clear_qr(&mut self) {
+        self.qr = None;
+        self.deadline = None;
+        self.qr_status = None;
+    }
+}
+
+fn render_image(mut image: RgbaImage) -> Arc<RenderImage> {
+    for pixel in image.pixels_mut() {
+        pixel.0.swap(0, 2);
+    }
+    Arc::new(RenderImage::new([image::Frame::new(image)]))
+}
+
+fn load_background(
+    key: &BackgroundKey,
+    cached: Option<(Arc<RgbaImage>, Arc<RenderImage>)>,
+) -> Result<BackgroundImages, String> {
+    let (source, preview) = if let Some(cached) = cached {
+        cached
+    } else {
+        let metadata = std::fs::metadata(&key.path).map_err(|_| "无法读取图片文件。")?;
+        if !metadata.is_file() || metadata.len() > 64 * 1024 * 1024 {
+            return Err("图片不存在，或文件超过 64 MiB。".into());
+        }
+        let reader = || {
+            image::ImageReader::open(&key.path)
+                .and_then(|reader| reader.with_guessed_format())
+                .map_err(|_| "无法读取图片文件。")
+        };
+        let probe = reader()?;
+        if !matches!(
+            probe.format(),
+            Some(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
+        ) {
+            return Err("请选择 PNG、JPEG 或 WebP 图片。".into());
+        }
+        let (w, h) = probe.into_dimensions().map_err(|_| "无法读取图片尺寸。")?;
+        if w < 64 || h < 64 || u64::from(w) * u64::from(h) > 40_000_000 {
+            return Err("图片尺寸不受支持（至少 64×64，最多 4000 万像素）。".into());
+        }
+        let mut decoder = reader()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(w);
+        limits.max_image_height = Some(h);
+        decoder.limits(limits);
+        let decoded = decoder.decode().map_err(|_| "无法解码该图片。")?;
+        let preview = render_image(decoded.thumbnail(760, 540).into_rgba8());
+        (Arc::new(decoded.into_rgba8()), preview)
+    };
+    let [x, y, w, h] = key.crop;
+    let (sw, sh) = source.dimensions();
+    let x = ((x * sw as f32).round() as u32).min(sw - 1);
+    let y = ((y * sh as f32).round() as u32).min(sh - 1);
+    let w = ((w * sw as f32).round() as u32).clamp(1, sw - x);
+    let h = ((h * sh as f32).round() as u32).clamp(1, sh - y);
+    let crop = imageops::crop_imm(&*source, x, y, w, h);
+    let limit = if key.blur > 0.5 { 720 } else { 1600 };
+    let longest = w.max(h);
+    let mut result = if longest > limit {
+        imageops::resize(
+            &*crop,
+            (w * limit / longest).max(1),
+            (h * limit / longest).max(1),
+            imageops::FilterType::Triangle,
+        )
+    } else {
+        crop.to_image()
+    };
+    if key.blur > 0.5 {
+        result = imageops::blur(
+            &result,
+            key.blur / 100. * result.width().max(result.height()) as f32 / 24.,
+        );
+    }
+    if key.brightness < 100. {
+        for pixel in result.pixels_mut() {
+            for channel in &mut pixel.0[..3] {
+                *channel = (f32::from(*channel) * key.brightness / 100.).round() as u8;
+            }
+        }
+    }
+    Ok(BackgroundImages {
+        source,
+        preview,
+        painted: render_image(result),
+    })
+}
+
+fn make_qr(url: &str) -> Option<Arc<RenderImage>> {
+    let qr = qrcode::QrCode::new(url.as_bytes()).ok()?;
+    let modules = qr.width() as u32 + 8;
+    let scale = (232 / modules).max(1);
+    let picture = RgbaImage::from_fn(modules * scale, modules * scale, |x, y| {
+        let (x, y) = (x / scale, y / scale);
+        let dark = x >= 4
+            && y >= 4
+            && x < modules - 4
+            && y < modules - 4
+            && qr[((x - 4) as usize, (y - 4) as usize)] == qrcode::Color::Dark;
+        let value = if dark { 0 } else { 255 };
+        image::Rgba([value, value, value, 255])
+    });
+    Some(render_image(picture))
+}
+
+fn stack() -> Div {
+    div().flex().flex_col().gap_3().min_w_0()
+}
+fn row() -> Div {
+    div().flex().flex_wrap().items_center().gap_2()
+}
+fn scroll(id: &'static str, content: Div) -> AnyElement {
+    div()
+        .id(id)
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .child(content)
+        .into_any_element()
+}
+fn card(p: Palette) -> Div {
+    stack().bg(p.surface).rounded_lg().p_4()
+}
+fn note(text: impl Into<SharedString>, p: Palette) -> Div {
+    div().text_sm().text_color(p.muted).child(text.into())
+}
+fn label(text: impl Into<SharedString>) -> Div {
+    div()
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .child(text.into())
+}
+fn epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+impl App {
+    fn preference_button(
+        &self,
+        id: impl Into<ElementId>,
+        text: impl Into<SharedString>,
+        primary: bool,
+        enabled: bool,
+        cx: &mut Context<Self>,
+        f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> AnyElement {
+        action_button(id, text, self.palette(), primary, enabled)
+            .when(enabled, |element| {
+                element.on_click(cx.listener(move |app, _, window, cx| {
+                    f(app, window, cx);
+                    cx.notify();
+                }))
+            })
+            .into_any_element()
+    }
+
+    fn toggle(
+        &self,
+        id: &'static str,
+        text: &'static str,
+        selected: bool,
+        cx: &mut Context<Self>,
+        change: impl Fn(&mut Self) + 'static,
+    ) -> AnyElement {
+        self.preference_button(
+            id,
+            format!("{} {text}", if selected { "✓" } else { "○" }),
+            false,
+            true,
+            cx,
+            move |app, _, cx| {
+                change(app);
+                app.persist(cx);
+            },
+        )
+    }
+
+    fn setting_value(
+        &self,
+        id: &'static str,
+        display: String,
+        value: f32,
+        (min, max, step): (f32, f32, f32),
+        cx: &mut Context<Self>,
+        change: impl Fn(&mut Self, f32, &mut Context<Self>) + Copy + 'static,
+    ) -> Div {
+        row()
+            .child(label(display))
+            .child(self.preference_button(
+                (id, 0usize),
+                "−",
+                false,
+                value > min,
+                cx,
+                move |app, _, cx| change(app, (value - step).max(min), cx),
+            ))
+            .child(self.preference_button(
+                (id, 1usize),
+                "+",
+                false,
+                value < max,
+                cx,
+                move |app, _, cx| change(app, (value + step).min(max), cx),
+            ))
+    }
+
+    fn choose_path(&mut self, background: bool, window: &Window, cx: &mut Context<Self>) {
+        self.native_picker_open = true;
+        let prompt = if background {
+            "选择背景图片"
+        } else {
+            "选择下载目录"
+        };
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: background,
+            directories: !background,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        });
+        cx.spawn_in(window, async move |app, cx| {
+            let reply = picker.await;
+            let _ = app.update_in(cx, |app, window, cx| {
+                app.native_picker_open = false;
+                match reply {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            if background {
+                                app.settings.background_key = None;
+                                app.settings.crop = None;
+                                app.prefs.background = Some(path);
+                                app.prefs.crop = UNCROPPED;
+                                app.persist(cx);
+                            } else {
+                                app.settings.output.update(cx, |input, cx| {
+                                    input.set_value(path.display().to_string(), window, cx)
+                                });
+                            }
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => app.error = Some(format!("无法打开系统对话框：{prompt}。")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_preferences(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if !self.settings.inputs_initialized {
+            self.settings.inputs_initialized = true;
+            self.settings.output.update(cx, |input, cx| {
+                input.set_value(self.output.display().to_string(), window, cx)
+            });
+            self.settings.rate.update(cx, |input, cx| {
+                input.set_value(self.prefs.default_download_rate_mib.to_string(), window, cx)
+            });
+        }
+        let p = self.palette();
+        let mut tabs = row();
+        for (index, text) in ["外观", "背景", "下载", "界面", "隐私"]
+            .into_iter()
+            .enumerate()
+        {
+            tabs = tabs.child(self.preference_button(
+                ("prefs-section", index),
+                text,
+                self.settings.section == index,
+                true,
+                cx,
+                move |app, _, _| app.settings.section = index,
+            ));
+        }
+        let section = match self.settings.section {
+            0 => self.render_appearance(cx),
+            1 => self.render_background(cx),
+            2 => self.render_download_prefs(cx),
+            3 => self.render_layout(cx),
+            _ => card(p)
+                .child(heading("本地与隐私", p))
+                .child(note(
+                    "偏好保存在本机，不包含账号凭据或二维码。启动不自动搜索或恢复下载。",
+                    p,
+                ))
+                .child(note(
+                    "登录凭据按登录方式选择内存或系统凭据库；关闭窗口时暂停任务并保存可恢复状态。",
+                    p,
+                ))
+                .child(note(format!("状态目录：{}", self.state_dir.display()), p))
+                .child(note(
+                    "可使用 --state-dir <绝对目录> 隔离记录。不要与 CLI 同时写入同一状态目录。",
+                    p,
+                )),
+        };
+        scroll(
+            "preferences-scroll",
+            stack()
+                .child(row().justify_between().child(heading("设置", p)).child(
+                    self.preference_button(
+                        "about",
+                        "关于与更新",
+                        false,
+                        true,
+                        cx,
+                        |app, _, cx| {
+                            app.navigate(Page::About, cx);
+                        },
+                    ),
+                ))
+                .child(tabs)
+                .child(section),
+        )
+    }
+
+    fn render_appearance(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        let mut modes = row();
+        for (index, (mode, text)) in [
+            (AppearanceMode::System, "跟随系统"),
+            (AppearanceMode::Light, "浅色"),
+            (AppearanceMode::Dark, "深色"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            modes = modes.child(self.preference_button(
+                ("appearance", index),
+                text,
+                self.prefs.appearance == mode,
+                true,
+                cx,
+                move |app, _, cx| {
+                    app.prefs.appearance = mode;
+                    app.persist(cx);
+                },
+            ));
+        }
+        let mut accents = row();
+        for preset in THEMES.iter() {
+            accents = accents.child(self.preference_button(
+                preset.id,
+                preset.name,
+                self.prefs.theme == preset.id,
+                true,
+                cx,
+                move |app, _, cx| {
+                    app.prefs.theme = preset.id.into();
+                    app.persist(cx);
+                },
+            ));
+        }
+        card(p)
+            .child(heading("外观", p))
+            .child(label("外观模式"))
+            .child(modes)
+            .child(label("主题色"))
+            .child(accents)
+            .child(row().child(self.preference_button(
+                "appearance-reset",
+                "恢复默认外观",
+                false,
+                true,
+                cx,
+                |app, _, cx| {
+                    let default = GuiPrefs::default();
+                    app.prefs.theme = default.theme;
+                    app.prefs.appearance = default.appearance;
+                    app.prefs.background = default.background;
+                    app.prefs.crop = default.crop;
+                    app.prefs.opacity = default.opacity;
+                    app.prefs.blur = default.blur;
+                    app.prefs.background_brightness = default.background_brightness;
+                    app.prefs.background_scope = default.background_scope;
+                    app.prefs.reduced_motion = default.reduced_motion;
+                    app.prefs.compact = default.compact;
+                    app.prefs.ui_scale = default.ui_scale;
+                    app.prefs.start_page = default.start_page;
+                    app.prefs.confirm_close = default.confirm_close;
+                    app.settings.scale = None;
+                    app.settings.crop = None;
+                    app.persist(cx);
+                },
+            )))
+    }
+
+    fn render_background(&mut self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        let exists = self.prefs.background.is_some();
+        let can_crop = self.settings.background_images.is_some()
+            && self.settings.background_key.as_ref().map(|key| &key.path)
+                == self.prefs.background.as_ref();
+        let mut panel = card(p)
+            .child(heading("背景图", p))
+            .child(note(
+                "只从本机读取图片，不上传、不联网；文件上限 64 MiB。",
+                p,
+            ))
+            .child(note(
+                self.prefs.background.as_ref().map_or_else(
+                    || "尚未选择背景图片".into(),
+                    |path| path.display().to_string(),
+                ),
+                p,
+            ))
+            .child(
+                row()
+                    .child(self.preference_button(
+                        "background-choose",
+                        "选择图片",
+                        true,
+                        !self.native_picker_open,
+                        cx,
+                        |app, window, cx| app.choose_path(true, window, cx),
+                    ))
+                    .child(self.preference_button(
+                        "background-crop",
+                        "裁剪图片",
+                        false,
+                        can_crop,
+                        cx,
+                        |app, _, _| app.settings.crop = Some(app.prefs.crop),
+                    ))
+                    .child(self.preference_button(
+                        "background-remove",
+                        "移除背景",
+                        false,
+                        exists,
+                        cx,
+                        |app, _, cx| {
+                            app.prefs.background = None;
+                            app.prefs.crop = UNCROPPED;
+                            app.settings.crop = None;
+                            app.persist(cx);
+                        },
+                    )),
+            );
+        if self.settings.background_loading {
+            panel = panel.child(note("正在读取并处理图片…", p));
+        }
+        if let Some(error) = &self.settings.background_error {
+            panel = panel.child(div().text_color(p.danger).child(error.clone()));
+        }
+        if let Some(crop) = self.settings.crop {
+            if let Some(images) = self
+                .settings
+                .background_images
+                .as_ref()
+                .filter(|_| can_crop)
+            {
+                let [x, y, w, h] = crop;
+                let (width, height) = images.source.dimensions();
+                let aspect = width as f32 / height as f32;
+                let width = (260. * aspect).min(420.);
+                panel = panel
+                    .child(label("裁剪预览"))
+                    .child(note(
+                        "调整左、上、宽、高，可使用键盘操作。应用前不改变当前背景。",
+                        p,
+                    ))
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(width))
+                            .h(px(width / aspect))
+                            .child(
+                                img(images.preview.clone())
+                                    .size_full()
+                                    .object_fit(ObjectFit::Fill),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .left(relative(x))
+                                    .top(relative(y))
+                                    .w(relative(w))
+                                    .h(relative(h))
+                                    .border_2()
+                                    .border_color(p.accent),
+                            ),
+                    );
+                for (i, (id, text)) in [
+                    ("crop-x", "左"),
+                    ("crop-y", "上"),
+                    ("crop-width", "宽"),
+                    ("crop-height", "高"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let min = if i < 2 { 0. } else { 0.02 };
+                    let max = if i < 2 {
+                        1. - crop[i + 2]
+                    } else {
+                        1. - crop[i - 2]
+                    };
+                    panel = panel.child(self.setting_value(
+                        id,
+                        format!("{text} {:.0}%", crop[i] * 100.),
+                        crop[i],
+                        (min, max, 0.02),
+                        cx,
+                        move |app, value, _| {
+                            if let Some(crop) = &mut app.settings.crop {
+                                crop[i] = value;
+                            }
+                        },
+                    ));
+                }
+                return panel.child(
+                    row()
+                        .child(self.preference_button(
+                            "crop-apply",
+                            "应用裁剪",
+                            true,
+                            true,
+                            cx,
+                            |app, _, cx| {
+                                if let Some(crop) = app.settings.crop.take() {
+                                    app.prefs.crop = crop;
+                                    app.persist(cx);
+                                }
+                            },
+                        ))
+                        .child(self.preference_button(
+                            "crop-reset",
+                            "重置范围",
+                            false,
+                            true,
+                            cx,
+                            |app, _, _| app.settings.crop = Some(UNCROPPED),
+                        ))
+                        .child(self.preference_button(
+                            "crop-cancel",
+                            "取消裁剪",
+                            false,
+                            true,
+                            cx,
+                            |app, _, _| app.settings.crop = None,
+                        )),
+                );
+            }
+        }
+        let mut scopes = row().child(label("铺放范围"));
+        for (index, (scope, text)) in [
+            (BackgroundScope::Full, "整个窗口"),
+            (BackgroundScope::WithoutSidebar, "仅内容区"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            scopes = scopes.child(self.preference_button(
+                ("background-scope", index),
+                text,
+                self.prefs.background_scope == scope,
+                true,
+                cx,
+                move |app, _, cx| {
+                    app.prefs.background_scope = scope;
+                    app.persist(cx);
+                },
+            ));
+        }
+        panel
+            .child(scopes)
+            .child(self.setting_value(
+                "background-opacity",
+                format!("不透明度 {:.0}%", self.prefs.opacity),
+                self.prefs.opacity,
+                (0., 100., 1.),
+                cx,
+                |app, value, cx| {
+                    app.prefs.opacity = value;
+                    app.persist(cx);
+                },
+            ))
+            .child(self.setting_value(
+                "background-brightness",
+                format!("亮度 {:.0}%", self.prefs.background_brightness),
+                self.prefs.background_brightness,
+                (20., 100., 1.),
+                cx,
+                |app, value, cx| {
+                    app.prefs.background_brightness = value;
+                    app.persist(cx);
+                },
+            ))
+            .child(self.setting_value(
+                "background-blur",
+                format!("模糊程度 {:.0}%", self.prefs.blur),
+                self.prefs.blur,
+                (0., 100., 1.),
+                cx,
+                |app, value, cx| {
+                    app.prefs.blur = value;
+                    app.persist(cx);
+                },
+            ))
+    }
+
+    fn render_download_prefs(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        let path = PathBuf::from(self.settings.output.read(cx).value().trim());
+        let rate = self
+            .settings
+            .rate
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|rate| (0. ..=crate::prefs::MAX_DOWNLOAD_RATE_MIB).contains(rate));
+        card(p)
+            .child(heading("下载位置", p))
+            .child(note(
+                "请输入或选择绝对目录。只影响后续新任务，已有任务保持原路径。",
+                p,
+            ))
+            .child(Input::new(&self.settings.output))
+            .child(
+                row()
+                    .child(self.preference_button(
+                        "output-choose",
+                        "选择文件夹",
+                        false,
+                        !self.native_picker_open,
+                        cx,
+                        |app, window, cx| app.choose_path(false, window, cx),
+                    ))
+                    .child(self.preference_button(
+                        "output-apply",
+                        "应用保存位置",
+                        true,
+                        self.ready && !self.pending && path.is_absolute() && path != self.output,
+                        cx,
+                        move |app, _, cx| app.request(Operation::ValidateOutput(path.clone()), cx),
+                    )),
+            )
+            .child(note(format!("当前生效：{}", self.output.display()), p))
+            .child(label("默认下载限速（MiB/s）"))
+            .child(
+                row()
+                    .child(div().w(px(170.)).child(Input::new(&self.settings.rate)))
+                    .child(self.preference_button(
+                        "rate-apply",
+                        "应用默认限速",
+                        true,
+                        rate.is_some_and(|rate| rate != self.prefs.default_download_rate_mib),
+                        cx,
+                        move |app, _, cx| {
+                            if let Some(rate) = rate {
+                                app.prefs.default_download_rate_mib = sanitize_download_rate(rate);
+                                app.persist(cx);
+                            }
+                        },
+                    )),
+            )
+            .child(note(
+                "0 不限速。新下载使用此默认值，可在下载的高级设置中修改。",
+                p,
+            ))
+            .when(rate.is_none(), |panel| {
+                panel.child(
+                    div()
+                        .text_color(p.danger)
+                        .child("请输入 0 至 10240 之间的数字。"),
+                )
+            })
+    }
+
+    fn render_layout(&self, cx: &mut Context<Self>) -> Div {
+        let p = self.palette();
+        let scale = self.settings.scale.unwrap_or(self.prefs.ui_scale);
+        let mut startup = row().child(label("启动页面"));
+        for (index, (page, text)) in [(StartPage::Discover, "发现"), (StartPage::Queue, "下载")]
+            .into_iter()
+            .enumerate()
+        {
+            startup = startup.child(self.preference_button(
+                ("start-page", index),
+                text,
+                self.prefs.start_page == page,
+                true,
+                cx,
+                move |app, _, cx| {
+                    app.prefs.start_page = page;
+                    app.persist(cx);
+                },
+            ));
+        }
+        card(p)
+            .child(heading("界面与动效", p))
+            .child(row().child(self.toggle(
+                "reduced-motion",
+                "减少动态效果",
+                self.prefs.reduced_motion,
+                cx,
+                |app| app.prefs.reduced_motion = !app.prefs.reduced_motion,
+            )))
+            .child(note("减少过渡和循环动效；状态与进度仍实时更新。", p))
+            .child(row().child(self.toggle(
+                "compact-list",
+                "紧凑列表",
+                self.prefs.compact,
+                cx,
+                |app| app.prefs.compact = !app.prefs.compact,
+            )))
+            .child(note("缩小界面间距，适合小屏或任务较多时。", p))
+            .child(self.setting_value(
+                "ui-scale",
+                format!("界面缩放 {:.0}%", scale * 100.),
+                scale,
+                (0.8, 1.3, 0.05),
+                cx,
+                |app, value, _| app.settings.scale = Some((value * 100.).round() / 100.),
+            ))
+            .child(row().child(self.preference_button(
+                "ui-scale-apply",
+                "应用缩放",
+                true,
+                (scale - self.prefs.ui_scale).abs() > 0.001,
+                cx,
+                move |app, _, cx| {
+                    app.prefs.ui_scale = scale;
+                    app.settings.scale = None;
+                    app.persist(cx);
+                },
+            )))
+            .child(startup)
+            .child(row().child(self.toggle(
+                "confirm-close",
+                "关闭窗口前先确认",
+                self.prefs.confirm_close,
+                cx,
+                |app| app.prefs.confirm_close = !app.prefs.confirm_close,
+            )))
+    }
+
+    pub(super) fn render_about(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
+        let status = self.updates.status();
+        let can_check = self.updates.can_check();
+        let text = match status {
+            Status::Idle if !can_check => "当前会话不检查更新".into(),
+            Status::Idle => "尚未检查更新".into(),
+            Status::Checking => "正在检查更新…".into(),
+            Status::UpToDate => "已是最新版本".into(),
+            Status::NoCompatibleRelease => "更高版本暂无适用于当前平台的 GUI 包".into(),
+            Status::Available(release) => format!("发现新版本 {}", release.tag),
+            Status::Downloading(release) => format!("正在下载 {}…", release.tag),
+            Status::Ready { version } => format!("v{version} 已安装，重启后生效"),
+            Status::Error(error) => error.clone(),
+        };
+        let installable = update::restart_entry().is_ok();
+        let control = match status {
+            Status::Available(_) if installable => self.preference_button(
+                "install-update",
+                "下载并安装",
+                true,
+                true,
+                cx,
+                |app, _, _| app.updates.install(),
+            ),
+            Status::Ready { .. } => self.preference_button(
+                "restart-update",
+                "重启使用新版本",
+                true,
+                true,
+                cx,
+                |app, window, cx| app.restart_for_update(window, cx),
+            ),
+            _ => self.preference_button(
+                "check-update",
+                "检查更新",
+                true,
+                can_check && !status.is_checking(),
+                cx,
+                |app, _, _| app.updates.start(app.prefs.update_channel()),
+            ),
+        };
+        let last = self.prefs.last_check;
+        let last_check = if last == 0 {
+            "从未检查".into()
+        } else {
+            let minutes = epoch().saturating_sub(last) / 60;
+            match minutes {
+                0 => "刚刚".into(),
+                1..=59 => format!("{minutes} 分钟前"),
+                60..=1439 => format!("{} 小时前", minutes / 60),
+                _ => format!("{} 天前", minutes / 1440),
+            }
+        };
+        let mut channels = row().child(label("更新通道"));
+        for (index, (channel, text)) in [
+            (UpdateChannel::Stable, "稳定版"),
+            (UpdateChannel::Beta, "Beta"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            channels = channels.child(self.preference_button(
+                ("update-channel", index),
+                text,
+                self.prefs.update_channel() == channel,
+                !status.is_checking(),
+                cx,
+                move |app, _, cx| {
+                    app.prefs.update.allow_pre_release = channel == UpdateChannel::Beta;
+                    app.persist(cx);
+                },
+            ));
+        }
+        scroll(
+            "about-scroll",
+            stack()
+                .child(
+                    row()
+                        .justify_between()
+                        .child(heading("关于与更新", p))
+                        .child(self.preference_button(
+                            "back-to-settings",
+                            "返回设置",
+                            false,
+                            true,
+                            cx,
+                            |app, _, cx| {
+                                app.navigate(Page::Settings, cx);
+                            },
+                        )),
+                )
+                .child(
+                    card(p)
+                        .child(label(format!("BiliDL v{}", update::VERSION)))
+                        .child(
+                            div()
+                                .text_color(if matches!(status, Status::Error(_)) {
+                                    p.danger
+                                } else {
+                                    p.text
+                                })
+                                .child(text),
+                        )
+                        .child(row().child(control))
+                        .child(note(format!("上次检查：{last_check}"), p))
+                        .when(can_check && !installable, |view| {
+                            view.child(note("此构建仅支持检查更新，不支持自动安装。", p))
+                        }),
+                )
+                .child(
+                    card(p)
+                        .child(heading("更新设置", p))
+                        .child(row().child(self.toggle(
+                            "automatic-check",
+                            "自动检查更新（每天最多一次）",
+                            self.prefs.update.check_updates,
+                            cx,
+                            |app| {
+                                app.prefs.update.check_updates = !app.prefs.update.check_updates;
+                                if app.prefs.update.check_updates && app.updates.automatic_due() {
+                                    app.updates.automatic(app.prefs.update_channel());
+                                }
+                            },
+                        )))
+                        .when(installable, |view| {
+                            view.child(row().child(self.toggle(
+                                "automatic-install",
+                                "自动安装更新（重启应用后生效）",
+                                self.prefs.update.auto_update,
+                                cx,
+                                |app| app.prefs.update.auto_update = !app.prefs.update.auto_update,
+                            )))
+                        })
+                        .child(note("更新通道决定检查稳定版还是包含预发布的 Beta。", p))
+                        .child(channels),
+                )
+                .child(
+                    card(p)
+                        .child(heading("项目与支持", p))
+                        .child(
+                            row()
+                                .child(self.preference_button(
+                                    "project-repo",
+                                    "GitHub 仓库",
+                                    false,
+                                    true,
+                                    cx,
+                                    |_, _, cx| cx.open_url(update::REPO_URL),
+                                ))
+                                .child(self.preference_button(
+                                    "project-issues",
+                                    "反馈问题",
+                                    false,
+                                    true,
+                                    cx,
+                                    |_, _, cx| cx.open_url(update::ISSUES_URL),
+                                )),
+                        )
+                        .child(note(format!("状态目录：{}", self.state_dir.display()), p)),
+                ),
+        )
+    }
+
+    fn request_account(
+        &mut self,
+        operation: Operation,
+        action: AccountAction,
+        cx: &mut Context<Self>,
+    ) {
+        self.request(operation, cx);
+        if self.pending {
+            self.settings.action = Some(action);
+        }
+    }
+
+    pub(super) fn render_accounts(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let p = self.palette();
+        let target = self.account_for;
+        let running = self.settings.action == Some(AccountAction::Login);
+        let available = self.ready && !self.pending;
+        let mut result = stack().child(
+            row()
+                .child(heading(
+                    if target.is_some() {
+                        "选择此任务的账号"
+                    } else {
+                        "账号与登录"
+                    },
+                    p,
+                ))
+                .child(self.preference_button(
+                    "account-back",
+                    "返回",
+                    false,
+                    !running,
+                    cx,
+                    |app, _, cx| {
+                        app.settings.adding = false;
+                        app.settings.confirm_logout = false;
+                        app.return_from_accounts(cx);
+                    },
+                )),
+        );
+        if let Some(auth) = &self.auth {
+            if let Some(notice) = &auth.notice {
+                result = result.child(note(notice.clone(), p));
+            }
+            for (index, profile) in auth.profiles.iter().enumerate() {
+                let active = auth.selected_profile.as_ref() == Some(&profile.id);
+                let use_id = profile.id.clone();
+                let forget_id = use_id.clone();
+                let validity = match profile.validity {
+                    ProfileValidity::Valid => "有效",
+                    ProfileValidity::Expired => "已过期",
+                    ProfileValidity::Unknown => "未验证",
+                };
+                let vip = match profile.account.vip {
+                    Some(true) => "大会员",
+                    Some(false) => "普通账号",
+                    None => "会员状态未知",
+                };
+                let expiry = profile.expires_at.map_or_else(
+                    || "登录有效期：站点未提供".to_owned(),
+                    |time| {
+                        let left = (time / 1000).saturating_sub(epoch());
+                        if left == 0 {
+                            "登录凭据已过期".into()
+                        } else {
+                            format!("距登录凭据到期还有 {} 小时", left.div_ceil(3600))
+                        }
+                    },
+                );
+                let mut actions = row().child(self.preference_button(
+                    ("profile-use", index),
+                    if target.is_some() {
+                        "使用并重试"
+                    } else if active {
+                        "当前账号"
+                    } else {
+                        "使用"
+                    },
+                    target.is_some(),
+                    available && (target.is_some() || !active),
+                    cx,
+                    move |app, _, cx| {
+                        if let Some(id) = target {
+                            app.request(
+                                Operation::RetargetProfile {
+                                    id,
+                                    profile: Some(use_id.clone()),
+                                },
+                                cx,
+                            );
+                        } else {
+                            app.request_account(
+                                Operation::SelectProfile(use_id.clone()),
+                                AccountAction::Select,
+                                cx,
+                            );
+                        }
+                    },
+                ));
+                if target.is_none() {
+                    actions = actions.child(self.preference_button(
+                        ("profile-forget", index),
+                        "移除凭据",
+                        false,
+                        available,
+                        cx,
+                        move |app, _, cx| {
+                            app.request(Operation::ForgetProfile(forget_id.clone()), cx)
+                        },
+                    ));
+                }
+                result = result.child(
+                    card(p)
+                        .child(label(profile.account.name.clone()))
+                        .child(note(
+                            format!(
+                                "{vip} · {validity} · {}",
+                                if profile.remembered {
+                                    "已记住"
+                                } else {
+                                    "仅本次会话"
+                                }
+                            ),
+                            p,
+                        ))
+                        .child(note(expiry, p))
+                        .child(actions),
+                );
+            }
+        }
+        let logged_in = self.auth.as_ref().is_some_and(|auth| auth.logged_in);
+        if self
+            .auth
+            .as_ref()
+            .is_none_or(|auth| auth.profiles.is_empty())
+        {
+            result = result.child(note("没有可选的登录凭据。", p));
+        }
+        if logged_in && target.is_none() && !self.settings.adding && !running {
+            let mut actions = row()
+                .child(self.preference_button(
+                    "add-account",
+                    "添加账号",
+                    true,
+                    available,
+                    cx,
+                    |app, _, _| {
+                        app.settings.adding = true;
+                        app.settings.remember = false;
+                        app.settings.confirm_logout = false;
+                    },
+                ))
+                .child(self.preference_button(
+                    "anonymous-account",
+                    "使用访客",
+                    false,
+                    available,
+                    cx,
+                    |app, _, cx| {
+                        app.request_account(Operation::Anonymous, AccountAction::Select, cx)
+                    },
+                ));
+            if self.settings.confirm_logout {
+                actions = actions
+                    .child(self.preference_button(
+                        "confirm-logout",
+                        "确认退出",
+                        false,
+                        available,
+                        cx,
+                        |app, _, cx| {
+                            app.settings.confirm_logout = false;
+                            app.request_account(Operation::Logout, AccountAction::Logout, cx);
+                        },
+                    ))
+                    .child(self.preference_button(
+                        "cancel-logout",
+                        "取消",
+                        false,
+                        true,
+                        cx,
+                        |app, _, _| app.settings.confirm_logout = false,
+                    ));
+            } else {
+                actions = actions.child(self.preference_button(
+                    "logout",
+                    "退出登录",
+                    false,
+                    available,
+                    cx,
+                    |app, _, _| app.settings.confirm_logout = true,
+                ));
+            }
+            return scroll(
+                "accounts-scroll",
+                result.child(
+                    card(p)
+                        .child(note(
+                            if self.settings.confirm_logout {
+                                "退出后需要重新扫码，确定退出吗？"
+                            } else if self.prefs.remember_login {
+                                "当前保持登录。凭据只保存在系统凭据库。"
+                            } else {
+                                "当前仅本次会话登录。"
+                            },
+                            p,
+                        ))
+                        .child(actions),
+                ),
+            );
+        }
+        let mut login = card(p)
+            .child(heading(
+                if self.settings.adding || target.is_some() {
+                    "添加账号"
+                } else {
+                    "扫码登录"
+                },
+                p,
+            ))
+            .child(note("使用哔哩哔哩手机客户端扫码。", p));
+        if running {
+            let left = self
+                .settings
+                .deadline
+                .map(|time| time.saturating_duration_since(Instant::now()));
+            let expired = left.is_some_and(|time| time.is_zero())
+                || self.settings.qr_status == Some(QrStatus::Expired);
+            let status = if self.settings.cancelling {
+                "正在取消，请等待当前请求结束…"
+            } else if expired {
+                "二维码已过期，正在结束会话…"
+            } else if self.settings.qr_status == Some(QrStatus::WaitingForConfirmation) {
+                "已扫码，请在手机上确认"
+            } else if self.settings.qr.is_some() {
+                "等待扫码"
+            } else {
+                "正在获取二维码…"
+            };
+            if let Some(qr) = self
+                .settings
+                .qr
+                .as_ref()
+                .filter(|_| !expired && !self.settings.cancelling)
+            {
+                login = login.child(
+                    img(qr.clone())
+                        .size(px(232.))
+                        .object_fit(ObjectFit::Contain),
+                );
+            }
+            login = login.child(label(status));
+            if let Some(left) = left.filter(|_| !self.settings.cancelling) {
+                login = login.child(note(format!("有效期剩余 {} 秒", left.as_secs()), p));
+            }
+            login = login.child(row().child(self.preference_button(
+                "login-cancel",
+                "取消登录",
+                false,
+                !self.settings.cancelling,
+                cx,
+                |app, _, cx| {
+                    app.settings.cancelling = true;
+                    app.settings.clear_qr();
+                    app.cancel(cx);
+                },
+            )));
+        } else {
+            let persistent = self.prefs.storage_path.is_none() || self.prefs.persistent_login;
+            let remembered = self.settings.remember && persistent;
+            login = login
+                .child(
+                    row()
+                        .child(self.preference_button(
+                            "login-once",
+                            "仅本次登录",
+                            !remembered,
+                            available,
+                            cx,
+                            |app, _, _| app.settings.remember = false,
+                        ))
+                        .child(self.preference_button(
+                            "login-remember",
+                            "保持登录状态",
+                            remembered,
+                            available && persistent,
+                            cx,
+                            |app, _, _| app.settings.remember = true,
+                        )),
+                )
+                .child(note(
+                    if !persistent {
+                        "当前隔离配置不能使用系统凭据库。"
+                    } else if remembered {
+                        "凭据保存在系统凭据库，下次启动可自动恢复。"
+                    } else {
+                        "凭据仅保留在内存中，关闭应用即清除。"
+                    },
+                    p,
+                ));
+            let activate = target.is_none() && !self.settings.adding;
+            let mut actions = row().child(self.preference_button(
+                "login-start",
+                "获取登录二维码",
+                true,
+                available,
+                cx,
+                move |app, _, cx| {
+                    app.settings.clear_qr();
+                    app.request_account(
+                        Operation::Login {
+                            remember: remembered,
+                            activate,
+                        },
+                        AccountAction::Login,
+                        cx,
+                    );
+                },
+            ));
+            if self.settings.adding {
+                actions = actions.child(self.preference_button(
+                    "add-cancel",
+                    "取消添加",
+                    false,
+                    true,
+                    cx,
+                    |app, _, _| app.settings.adding = false,
+                ));
+            }
+            if self.prefs.remember_login && !logged_in && !self.settings.adding && target.is_none()
+            {
+                actions = actions.child(self.preference_button(
+                    "login-restore",
+                    "恢复保存的登录",
+                    false,
+                    available,
+                    cx,
+                    |app, _, cx| {
+                        app.request_account(Operation::RestoreSession, AccountAction::Restore, cx)
+                    },
+                ));
+            }
+            if logged_in && target.is_some() {
+                login = login.child(note("添加账号不会改变全局账号。", p));
+            }
+            login = login.child(actions).child(note(
+                "点击获取后才连接登录服务；登录成功前不会改变当前账号。",
+                p,
+            ));
+        }
+        scroll("accounts-scroll", result.child(login))
+    }
+
+    pub(super) fn preferences_login(
+        &mut self,
+        snapshot: AuthSnapshot,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.settings.action != Some(AccountAction::Login) || self.settings.cancelling {
+            return;
+        }
+        self.settings.qr_status = snapshot.qr_status;
+        if let Some(challenge) = snapshot.qr {
+            self.settings.qr = make_qr(&challenge.login_url);
+            if self.settings.qr.is_none() {
+                self.error = Some("无法生成二维码，请取消后重试。".into());
+            }
+            let deadline = Instant::now() + Duration::from_secs(challenge.expires_in_secs);
+            self.settings.deadline = Some(deadline);
+            let executor = cx.background_executor().clone();
+            cx.spawn(async move |app, cx| {
+                while Instant::now() < deadline {
+                    executor.timer(Duration::from_secs(1)).await;
+                    if !app
+                        .update(cx, |app, cx| {
+                            if app.settings.deadline != Some(deadline) {
+                                return false;
+                            }
+                            if Instant::now() >= deadline {
+                                app.settings.qr = None;
+                            }
+                            cx.notify();
+                            true
+                        })
+                        .unwrap_or(false)
+                    {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn preferences_operation_failed(&mut self, cx: &mut Context<Self>) {
+        if self.settings.action.take() == Some(AccountAction::Login) {
+            self.settings.clear_qr();
+            self.settings.cancelling = false;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn set_default_output(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.output.update(cx, |input, cx| {
+            input.set_value(path.display().to_string(), window, cx)
+        });
+        self.output = path.clone();
+        self.prefs.output = Some(path);
+        self.persist(cx);
+    }
+
+    pub(super) fn preferences_outcome(
+        &mut self,
+        outcome: Outcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Outcome> {
+        match outcome {
+            Outcome::Output(path) => self.set_default_output(path, window, cx),
+            Outcome::Auth(mut snapshot) => {
+                snapshot.qr = None;
+                snapshot.qr_status = None;
+                let action = self.settings.action.take();
+                if action == Some(AccountAction::Login) {
+                    self.settings.clear_qr();
+                    self.settings.cancelling = false;
+                }
+                let remembered = snapshot.selected_profile.as_ref().is_some_and(|id| {
+                    snapshot
+                        .profiles
+                        .iter()
+                        .any(|profile| profile.id == *id && profile.remembered)
+                });
+                if self.prefs.remember_login != remembered {
+                    self.prefs.remember_login = remembered;
+                    self.persist(cx);
+                }
+                let logged_in = snapshot.logged_in;
+                self.auth = Some(snapshot);
+                if action == Some(AccountAction::Select)
+                    || (action == Some(AccountAction::Login) && logged_in)
+                {
+                    self.settings.adding = false;
+                    if matches!(self.page, super::Page::Account) {
+                        self.return_from_accounts(cx);
+                    }
+                }
+            }
+            Outcome::ProfileAdded {
+                mut auth,
+                profile_id,
+            } => {
+                auth.qr = None;
+                auth.qr_status = None;
+                self.auth = Some(auth);
+                self.settings.action = None;
+                self.settings.adding = false;
+                self.settings.cancelling = false;
+                self.settings.clear_qr();
+                if let Some(id) = self.account_for {
+                    self.request(
+                        Operation::RetargetProfile {
+                            id,
+                            profile: Some(profile_id),
+                        },
+                        cx,
+                    );
+                } else if matches!(self.page, super::Page::Account) {
+                    self.return_from_accounts(cx);
+                }
+            }
+            outcome => return Some(outcome),
+        }
+        cx.notify();
+        None
+    }
+}

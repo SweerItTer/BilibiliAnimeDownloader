@@ -6,7 +6,7 @@ use std::{
 };
 use tokio::{
     runtime::Handle,
-    sync::{mpsc, watch},
+    sync::{mpsc, watch, Notify},
     task::{JoinHandle, JoinSet},
 };
 
@@ -64,14 +64,6 @@ pub enum Operation {
     },
     BrowseConditions(PgcSection),
     Browse(BrowseQuery),
-    BeginVerification {
-        request: VerificationRequest,
-        profile: Option<String>,
-    },
-    CompleteVerification {
-        challenge: VerificationChallenge,
-        proof: VerificationProof,
-    },
     Login {
         remember: bool,
         activate: bool,
@@ -108,8 +100,6 @@ pub enum Outcome {
     Retargeted(JobId),
     Revealed,
     BrowseConditions(BrowseConditions),
-    Verification(VerificationChallenge),
-    Verified,
     Auth(AuthSnapshot),
     ProfileAdded {
         auth: AuthSnapshot,
@@ -126,7 +116,7 @@ pub enum Event {
     Controlled(JobId, Result<()>),
     Cover {
         url: String,
-        image: Option<egui::ColorImage>,
+        image: Option<image::RgbaImage>,
     },
     /// Read-only decoration was preempted, rather than failing to load.
     CoverDeferred {
@@ -140,6 +130,7 @@ pub struct Bridge {
     covers: mpsc::Sender<String>,
     pub events: mpsc::Receiver<Event>,
     pub snapshots: watch::Receiver<Arc<QueueSnapshot>>,
+    pub(crate) changed: Arc<Notify>,
     shutdown: watch::Sender<bool>,
 }
 
@@ -152,7 +143,7 @@ struct SessionIo {
     events: mpsc::Sender<Event>,
     snapshots: watch::Sender<Arc<QueueSnapshot>>,
     stop: watch::Receiver<bool>,
-    ctx: egui::Context,
+    changed: Arc<Notify>,
 }
 
 pub struct Owner {
@@ -171,18 +162,20 @@ impl Owner {
 }
 
 impl Bridge {
-    fn channel_pair(ctx: egui::Context) -> (Self, SessionIo) {
+    fn channel_pair() -> (Self, SessionIo) {
         let (commands, receiver) = mpsc::channel(16);
         let (covers, cover_requests) = mpsc::channel(COVER_QUEUE);
         let (events_tx, events) = mpsc::channel(32);
         let (snapshots_tx, snapshots) = watch::channel(Arc::new(QueueSnapshot::default()));
         let (shutdown, stop) = watch::channel(false);
+        let changed = Arc::new(Notify::new());
         (
             Self {
                 commands,
                 covers,
                 events,
                 snapshots,
+                changed: changed.clone(),
                 shutdown,
             },
             SessionIo {
@@ -191,21 +184,12 @@ impl Bridge {
                 events: events_tx,
                 snapshots: snapshots_tx,
                 stop,
-                ctx,
+                changed,
             },
         )
     }
-    #[cfg(test)]
-    pub fn test_channel() -> (Self, mpsc::Sender<Event>, mpsc::Receiver<Command>) {
-        let (bridge, io) = Self::channel_pair(egui::Context::default());
-        (bridge, io.events, io.commands)
-    }
-    pub fn start(
-        config: Result<CoreConfig>,
-        runtime: &Handle,
-        ctx: egui::Context,
-    ) -> (Self, Owner) {
-        let (bridge, io) = Self::channel_pair(ctx);
+    pub fn start(config: Result<CoreConfig>, runtime: &Handle) -> (Self, Owner) {
+        let (bridge, io) = Self::channel_pair();
         let shutdown = bridge.shutdown.clone();
         let worker = runtime.spawn(serve(config, io));
         (bridge, Owner { worker, shutdown })
@@ -234,9 +218,60 @@ impl Bridge {
     }
 }
 
-async fn emit(events: &mpsc::Sender<Event>, ctx: &egui::Context, event: Event) {
-    if events.send(event).await.is_ok() {
-        ctx.request_repaint();
+// The native shell reports access failures without retaining service vouchers.
+fn without_verification(mut event: Event) -> Event {
+    match &mut event {
+        Event::InitFailed(error)
+        | Event::Finished(Err(error))
+        | Event::Controlled(_, Err(error))
+        | Event::Stopped(Err(error)) => error.verification = None,
+        Event::Finished(Ok(Outcome::Prepared { items, .. })) => {
+            for (_, result) in items.iter_mut().flat_map(|item| &mut item.catalogs) {
+                if let Err(error) = result {
+                    error.verification = None;
+                }
+            }
+        }
+        Event::Finished(Ok(Outcome::Enqueued {
+            error: Some(error), ..
+        })) => {
+            error.verification = None;
+        }
+        Event::Finished(Ok(Outcome::OutputInfo(info))) => {
+            for error in info.components.iter_mut().filter_map(|c| c.error.as_mut()) {
+                error.verification = None;
+            }
+        }
+        _ => {}
+    }
+    event
+}
+
+fn snapshot_for_gui(snapshot: &Arc<QueueSnapshot>) -> Arc<QueueSnapshot> {
+    let mut clean = Arc::clone(snapshot);
+    for (index, job) in snapshot.jobs.iter().enumerate() {
+        if job
+            .error
+            .iter()
+            .chain(job.components.iter().filter_map(|c| c.error.as_ref()))
+            .any(|error| error.verification.is_some())
+        {
+            let job = Arc::make_mut(&mut Arc::make_mut(&mut clean).jobs[index]);
+            for error in job
+                .error
+                .iter_mut()
+                .chain(job.components.iter_mut().filter_map(|c| c.error.as_mut()))
+            {
+                error.verification = None;
+            }
+        }
+    }
+    clean
+}
+
+async fn emit(events: &mpsc::Sender<Event>, changed: &Notify, event: Event) {
+    if events.send(without_verification(event)).await.is_ok() {
+        changed.notify_one();
     }
 }
 
@@ -264,7 +299,7 @@ async fn serve(config: Result<CoreConfig>, mut io: SessionIo) {
         if *io.stop.borrow() {
             emit(
                 &io.events,
-                &io.ctx,
+                &io.changed,
                 Event::Stopped(Ok(ShutdownReport::default())),
             )
             .await;
@@ -272,13 +307,13 @@ async fn serve(config: Result<CoreConfig>, mut io: SessionIo) {
         }
         match initialize(config.clone()).await {
             Ok(core) => break core,
-            Err(error) => emit(&io.events, &io.ctx, Event::InitFailed(error)).await,
+            Err(error) => emit(&io.events, &io.changed, Event::InitFailed(error)).await,
         }
         loop {
             tokio::select! {
                 biased;
                 _ = wait_cancel(&mut io.stop) => {
-                    emit(&io.events, &io.ctx, Event::Stopped(Ok(ShutdownReport::default()))).await;
+                    emit(&io.events, &io.changed, Event::Stopped(Ok(ShutdownReport::default()))).await;
                     return;
                 }
                 command = io.commands.recv() => match command {
@@ -291,13 +326,13 @@ async fn serve(config: Result<CoreConfig>, mut io: SessionIo) {
     };
     let jobs = core.jobs();
     let events = io.events.clone();
-    let ctx = io.ctx.clone();
     let snapshots = io.snapshots.clone();
+    let changed = io.changed.clone();
     let worker_error = serve_session(core.clone(), io, jobs.clone()).await;
     let report = core.shutdown(StopMode::Pause).await;
     let report = report.and_then(|report| worker_error.map_or(Ok(report), Err));
-    snapshots.send_replace(jobs.borrow().clone());
-    emit(&events, &ctx, Event::Stopped(report)).await;
+    snapshots.send_replace(snapshot_for_gui(&jobs.borrow()));
+    emit(&events, &changed, Event::Stopped(report)).await;
 }
 
 type SessionFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
@@ -310,10 +345,10 @@ trait Session: Clone + Send + 'static {
         operation: Operation,
         cancel: watch::Receiver<bool>,
         events: mpsc::Sender<Event>,
-        ctx: egui::Context,
+        changed: Arc<Notify>,
     ) -> SessionFuture<Result<Outcome>>;
     fn control(self, id: JobId, action: JobAction) -> SessionFuture<(JobId, Result<()>)>;
-    fn cover(self, url: String) -> SessionFuture<(String, Option<egui::ColorImage>)>;
+    fn cover(self, url: String) -> SessionFuture<(String, Option<image::RgbaImage>)>;
 }
 
 impl Session for Core {
@@ -322,14 +357,14 @@ impl Session for Core {
         operation: Operation,
         cancel: watch::Receiver<bool>,
         events: mpsc::Sender<Event>,
-        ctx: egui::Context,
+        changed: Arc<Notify>,
     ) -> SessionFuture<Result<Outcome>> {
-        Box::pin(execute(self, operation, cancel, events, ctx))
+        Box::pin(execute(self, operation, cancel, events, changed))
     }
     fn control(self, id: JobId, action: JobAction) -> SessionFuture<(JobId, Result<()>)> {
         Box::pin(async move { (id, Core::control(&self, id, action).await) })
     }
-    fn cover(self, url: String) -> SessionFuture<(String, Option<egui::ColorImage>)> {
+    fn cover(self, url: String) -> SessionFuture<(String, Option<image::RgbaImage>)> {
         Box::pin(async move {
             let image = Core::cover(&self, CoverRequest { url: url.clone() })
                 .await
@@ -344,8 +379,10 @@ async fn session_emit(io: &mut SessionIo, event: Event) -> bool {
     tokio::select! {
         biased;
         _ = wait_cancel(&mut io.stop) => false,
-        result = io.events.send(event) => {
-            if result.is_ok() { io.ctx.request_repaint(); }
+        result = io.events.send(without_verification(event)) => {
+            if result.is_ok() {
+                io.changed.notify_one();
+            }
             result.is_ok()
         }
     }
@@ -356,7 +393,8 @@ async fn serve_session<S: Session>(
     mut io: SessionIo,
     mut jobs: watch::Receiver<Arc<QueueSnapshot>>,
 ) -> Option<CoreError> {
-    io.snapshots.send_replace(jobs.borrow_and_update().clone());
+    io.snapshots
+        .send_replace(snapshot_for_gui(&jobs.borrow_and_update()));
     if !session_emit(&mut io, Event::Ready).await {
         return None;
     }
@@ -399,7 +437,7 @@ async fn serve_session<S: Session>(
                     while let Ok(url) = io.covers.try_recv() { deferred.push(url); }
                     let (tx, rx) = watch::channel(false);
                     cancellation = Some(tx);
-                    foreground.spawn(session.clone().run(operation, rx, io.events.clone(), io.ctx.clone()));
+                    foreground.spawn(session.clone().run(operation, rx, io.events.clone(), io.changed.clone()));
                     for url in deferred {
                         if !session_emit(&mut io, Event::CoverDeferred { url }).await { break 'session; }
                     }
@@ -448,8 +486,8 @@ async fn serve_session<S: Session>(
                     worker_error = Some(CoreError::new(ErrorCode::Shutdown, "core snapshot stream closed"));
                     break;
                 }
-                io.snapshots.send_replace(jobs.borrow_and_update().clone());
-                io.ctx.request_repaint();
+                io.snapshots.send_replace(snapshot_for_gui(&jobs.borrow_and_update()));
+                io.changed.notify_one();
             }
         }
     }
@@ -473,7 +511,7 @@ async fn execute(
     operation: Operation,
     mut cancel: watch::Receiver<bool>,
     events: mpsc::Sender<Event>,
-    ctx: egui::Context,
+    changed: Arc<Notify>,
 ) -> Result<Outcome> {
     match operation {
         Operation::Search(query) => tokio::select! {
@@ -554,14 +592,6 @@ async fn execute(
             _ = wait_cancel(&mut cancel) => Err(cancelled()),
             result = core.browse(query) => result.map(Outcome::Search),
         },
-        Operation::BeginVerification { request, profile } => core
-            .begin_verification(request, profile)
-            .await
-            .map(Outcome::Verification),
-        Operation::CompleteVerification { challenge, proof } => core
-            .complete_verification(challenge, proof)
-            .await
-            .map(|_| Outcome::Verified),
         Operation::Enqueue {
             selections,
             output_dir,
@@ -585,7 +615,7 @@ async fn execute(
                             receipts,
                             cancelled: false,
                             error: Some(error),
-                        })
+                        });
                     }
                 };
                 plans.push(plan);
@@ -606,7 +636,7 @@ async fn execute(
                             receipts,
                             cancelled: false,
                             error: Some(error),
-                        })
+                        });
                     }
                 }
             }
@@ -617,7 +647,7 @@ async fn execute(
             })
         }
         Operation::Login { remember, activate } => {
-            let snapshot = login(&core, remember, activate, &mut cancel, &events, &ctx).await?;
+            let snapshot = login(&core, remember, activate, &mut cancel, &events, &changed).await?;
             if activate {
                 Ok(Outcome::Auth(snapshot))
             } else {
@@ -663,9 +693,9 @@ async fn login(
     activate: bool,
     cancel: &mut watch::Receiver<bool>,
     events: &mpsc::Sender<Event>,
-    ctx: &egui::Context,
+    changed: &Notify,
 ) -> Result<AuthSnapshot> {
-    login_with_auth(remember, activate, cancel, events, ctx, |action| {
+    login_with_auth(remember, activate, cancel, events, changed, |action| {
         core.auth(action)
     })
     .await
@@ -676,7 +706,7 @@ async fn login_with_auth<F, Response>(
     activate: bool,
     cancel: &mut watch::Receiver<bool>,
     events: &mpsc::Sender<Event>,
-    ctx: &egui::Context,
+    changed: &Notify,
     auth: F,
 ) -> Result<AuthSnapshot>
 where
@@ -691,7 +721,7 @@ where
             .ok_or_else(|| CoreError::new(ErrorCode::Corruption, "QR challenge absent"))?
             .expires_in_secs;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(expires);
-        emit(events, ctx, Event::Login(start)).await;
+        emit(events, changed, Event::Login(start)).await;
         loop {
             tokio::select! {
                 biased;
@@ -720,7 +750,7 @@ where
             ) {
                 return Err(CoreError::new(ErrorCode::LoginRequired, "QR login expired"));
             }
-            emit(events, ctx, Event::Login(snapshot)).await;
+            emit(events, changed, Event::Login(snapshot)).await;
         }
     }
     .await;
@@ -736,14 +766,9 @@ fn completed_qr(snapshot: &AuthSnapshot) -> bool {
         && snapshot.login_profile.is_some()
 }
 
-fn decode_cover(bytes: CoverBytes) -> Option<egui::ColorImage> {
+fn decode_cover(bytes: CoverBytes) -> Option<image::RgbaImage> {
     let image = image::load_from_memory(&bytes.bytes).ok()?;
-    let thumb = image.thumbnail(480, 480).into_rgba8();
-    let (width, height) = thumb.dimensions();
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [width as usize, height as usize],
-        thumb.as_raw(),
-    ))
+    Some(image.thumbnail(480, 480).into_rgba8())
 }
 
 /// Core invokes this host adapter only with its verified exact owned allowlist.
@@ -826,23 +851,53 @@ fn reveal(path: PathBuf, select: bool) -> Result<()> {
 }
 
 pub fn error_message(error: &CoreError) -> String {
-    if error.http_status == Some(429) {
-        return "请求过于频繁（HTTP 429），已暂停向站点发送 API 请求。请稍后再试。".into();
+    if error.code != ErrorCode::VerificationRequired {
+        match error.http_status {
+            Some(429) => {
+                return "请求过于频繁（HTTP 429），已暂停向站点发送 API 请求。请稍后再试。".into();
+            }
+            Some(412) => return "站点暂时拒绝了此请求（HTTP 412），请稍后重试。".into(),
+            _ => {}
+        }
     }
-    if error.http_status == Some(412) {
-        return "站点暂时拒绝了此请求（HTTP 412），请稍后重试。".into();
-    }
-    let specific=match (error.code,error.operation.as_str()){
-        (ErrorCode::LoginRequired,"selected credential profile unavailable")=>Some("此任务原先使用的账号已不可用。请选择当前已登录的账号后重试。"),
-        (ErrorCode::RepresentationChanged,"selected representation verification")=>Some("已下载文件未通过所选规格校验，恢复数据已保留。可重试校验；若规格仍不符，请重新选择。"),
-        (ErrorCode::Conflict,"completed output ownership or content changed"|"refusing unowned or modified output removal"|"refusing unowned component removal"|"owned component content changed")=>Some("文件已被修改，或不属于这条下载记录，已保留文件。可以仅移除记录。"),
-        (ErrorCode::Conflict,"output already exists"|"output already exists without matching completion"|"manual output already exists"|"unowned component output exists")=>Some("保存位置已有不匹配的文件，已保留原文件。请选择其他目录后重试。"),
-        (ErrorCode::Conflict,"completed job retains its original admission settings; choose another output directory")=>Some("已有完成记录会保留原来的账号与设置。若需要新设置，请选择其他保存目录。"),
-        (ErrorCode::Conflict,"batch rate differs from admitted settings")=>Some("此批次已采用其他限速设置，请重新配置为新批次。"),
-        (ErrorCode::NativeCapability,"host recycle bin adapter unavailable")=>Some("当前平台无法使用回收站，未删除文件。可以仅移除记录。"),
-        (ErrorCode::Filesystem,"output location unavailable")=>Some("文件或目录已不存在，无法打开所在位置。"),
-        (ErrorCode::Busy,"state directory already has a writer")=>Some("下载记录正在被另一个进程使用。请先退出使用此状态目录的 CLI 或 GUI。"),
-        _=>None,
+    let specific = match (error.code, error.operation.as_str()) {
+        (ErrorCode::LoginRequired, "selected credential profile unavailable") => {
+            Some("此任务原先使用的账号已不可用。请选择当前已登录的账号后重试。")
+        }
+        (ErrorCode::RepresentationChanged, "selected representation verification") => Some(
+            "已下载文件未通过所选规格校验，恢复数据已保留。可重试校验；若规格仍不符，请重新选择。",
+        ),
+        (
+            ErrorCode::Conflict,
+            "completed output ownership or content changed"
+            | "refusing unowned or modified output removal"
+            | "refusing unowned component removal"
+            | "owned component content changed",
+        ) => Some("文件已被修改，或不属于这条下载记录，已保留文件。可以仅移除记录。"),
+        (
+            ErrorCode::Conflict,
+            "output already exists"
+            | "output already exists without matching completion"
+            | "manual output already exists"
+            | "unowned component output exists",
+        ) => Some("保存位置已有不匹配的文件，已保留原文件。请选择其他目录后重试。"),
+        (
+            ErrorCode::Conflict,
+            "completed job retains its original admission settings; choose another output directory",
+        ) => Some("已有完成记录会保留原来的账号与设置。若需要新设置，请选择其他保存目录。"),
+        (ErrorCode::Conflict, "batch rate differs from admitted settings") => {
+            Some("此批次已采用其他限速设置，请重新配置为新批次。")
+        }
+        (ErrorCode::NativeCapability, "host recycle bin adapter unavailable") => {
+            Some("当前平台无法使用回收站，未删除文件。可以仅移除记录。")
+        }
+        (ErrorCode::Filesystem, "output location unavailable") => {
+            Some("文件或目录已不存在，无法打开所在位置。")
+        }
+        (ErrorCode::Busy, "state directory already has a writer") => {
+            Some("下载记录正在被另一个进程使用。请先退出使用此状态目录的 CLI 或 GUI。")
+        }
+        _ => None,
     };
     if let Some(message) = specific {
         return message.into();
@@ -850,7 +905,7 @@ pub fn error_message(error: &CoreError) -> String {
     let help = match error.code {
         ErrorCode::InvalidInput => "输入无效，请检查编号、链接或绝对路径。",
         ErrorCode::VerificationRequired => {
-            "站点要求安全验证。完成验证后可重试；没有可用验证入口时，请先重试获取新验证信息。"
+            "站点要求第三方安全验证，无法在此应用内完成。请尝试其他内容，或稍后手动重试。"
         }
         ErrorCode::LoginRequired => "需要登录，或二维码已失效。请重新扫码。",
         ErrorCode::EntitlementRequired => "当前账号没有此内容的观看权限。",
@@ -946,7 +1001,7 @@ mod tests {
             operation: Operation,
             mut cancel: watch::Receiver<bool>,
             _: mpsc::Sender<Event>,
-            _: egui::Context,
+            _: Arc<Notify>,
         ) -> SessionFuture<Result<Outcome>> {
             Box::pin(async move {
                 self.started.send("foreground").await.unwrap();
@@ -985,7 +1040,7 @@ mod tests {
                 (id, Ok(()))
             })
         }
-        fn cover(self, url: String) -> SessionFuture<(String, Option<egui::ColorImage>)> {
+        fn cover(self, url: String) -> SessionFuture<(String, Option<image::RgbaImage>)> {
             Box::pin(async move {
                 let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
                 self.peak.fetch_max(active, Ordering::SeqCst);
@@ -1035,7 +1090,7 @@ mod tests {
     #[tokio::test]
     async fn bridge_reports_only_the_actual_terminal_result_of_a_delayed_operation() {
         let (session, mut requests) = fixture();
-        let (mut bridge, io) = Bridge::channel_pair(egui::Context::default());
+        let (mut bridge, io) = Bridge::channel_pair();
         let (_jobs, jobs) = watch::channel(Arc::new(QueueSnapshot::default()));
         let worker = tokio::spawn(serve_session(session.clone(), io, jobs));
         assert!(matches!(next_event(&mut bridge).await, Event::Ready));
@@ -1066,7 +1121,7 @@ mod tests {
     #[tokio::test]
     async fn cover_flood_is_bounded_and_preempted_before_foreground_work() {
         let (session, mut requests) = fixture();
-        let (mut bridge, io) = Bridge::channel_pair(egui::Context::default());
+        let (mut bridge, io) = Bridge::channel_pair();
         let (_jobs, jobs) = watch::channel(Arc::new(QueueSnapshot::default()));
         let worker = tokio::spawn(serve_session(session.clone(), io, jobs));
         assert!(matches!(next_event(&mut bridge).await, Event::Ready));
@@ -1125,7 +1180,7 @@ mod tests {
     #[tokio::test]
     async fn browse_conditions_can_be_cancelled_while_its_request_is_pending() {
         let (session, mut requests) = fixture();
-        let (mut bridge, io) = Bridge::channel_pair(egui::Context::default());
+        let (mut bridge, io) = Bridge::channel_pair();
         let (_jobs, jobs) = watch::channel(Arc::new(QueueSnapshot::default()));
         let worker = tokio::spawn(serve_session(session, io, jobs));
         assert!(matches!(next_event(&mut bridge).await, Event::Ready));
@@ -1148,7 +1203,7 @@ mod tests {
     #[tokio::test]
     async fn close_joins_admission_and_control_acknowledgements_without_aborting_them() {
         let (session, mut requests) = fixture();
-        let (mut bridge, io) = Bridge::channel_pair(egui::Context::default());
+        let (mut bridge, io) = Bridge::channel_pair();
         let (_jobs, jobs) = watch::channel(Arc::new(QueueSnapshot::default()));
         let worker = tokio::spawn(serve_session(session.clone(), io, jobs));
         assert!(matches!(next_event(&mut bridge).await, Event::Ready));
@@ -1180,7 +1235,7 @@ mod tests {
     #[tokio::test]
     async fn close_interrupts_event_backpressure_without_requiring_the_paint_loop() {
         let (session, _) = fixture();
-        let (bridge, io) = Bridge::channel_pair(egui::Context::default());
+        let (bridge, io) = Bridge::channel_pair();
         for _ in 0..32 {
             assert!(io.events.try_send(Event::Ready).is_ok());
         }
@@ -1242,7 +1297,7 @@ mod tests {
                 activate,
                 &mut cancelled,
                 &events,
-                &egui::Context::default(),
+                &Notify::new(),
                 move |action| {
                     let snapshot = match action {
                         AuthAction::StartQr {
@@ -1330,5 +1385,7 @@ mod tests {
             error_hint(&error).is_none(),
             "access challenges never get a transport diagnosis"
         );
+        error.http_status = Some(412);
+        assert!(error_message(&error).contains("第三方安全验证，无法在此应用内完成"));
     }
 }

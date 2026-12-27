@@ -1,71 +1,34 @@
 //! Shell-owned presentation preferences. Never stores credentials or QR data.
-use crate::theme::{self, Palette};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub struct ThemePreset {
     pub id: &'static str,
     pub name: &'static str,
-    pub palette: Palette,
-    dark_primary: egui::Color32,
-    dark_primary_hover: egui::Color32,
-}
-
-impl ThemePreset {
-    pub fn palette_for(&self, dark: bool) -> Palette {
-        if dark {
-            theme::dark_palette(self.dark_primary, self.dark_primary_hover)
-        } else {
-            self.palette
-        }
-    }
-}
-
-const fn rgb(v: (u8, u8, u8)) -> egui::Color32 {
-    egui::Color32::from_rgb(v.0, v.1, v.2)
 }
 
 pub const THEMES: [ThemePreset; 5] = [
     ThemePreset {
+        id: "tv-blue",
+        name: "蓝色",
+    },
+    ThemePreset {
         id: "violet",
         name: "紫色",
-        palette: theme::DEFAULT_PALETTE,
-        dark_primary: rgb((176, 160, 234)),
-        dark_primary_hover: rgb((195, 182, 248)),
     },
     ThemePreset {
         id: "2233-pink",
         name: "粉色",
-        palette: theme::light_palette(rgb((166, 58, 96)), rgb((144, 46, 80))),
-        dark_primary: rgb((230, 151, 179)),
-        dark_primary_hover: rgb((244, 173, 198)),
-    },
-    ThemePreset {
-        id: "tv-blue",
-        name: "蓝色",
-        palette: theme::light_palette(rgb((24, 103, 151)), rgb((20, 86, 128))),
-        dark_primary: rgb((113, 190, 230)),
-        dark_primary_hover: rgb((145, 208, 240)),
     },
     ThemePreset {
         id: "matcha",
         name: "绿色",
-        palette: theme::light_palette(rgb((32, 111, 75)), rgb((27, 93, 61))),
-        dark_primary: rgb((116, 196, 151)),
-        dark_primary_hover: rgb((145, 214, 175)),
     },
     ThemePreset {
         id: "sunset",
         name: "橙色",
-        palette: theme::light_palette(rgb((151, 75, 32)), rgb((132, 62, 24))),
-        dark_primary: rgb((228, 173, 124)),
-        dark_primary_hover: rgb((243, 194, 151)),
     },
 ];
-
-pub fn theme_index(id: &str) -> usize {
-    THEMES.iter().position(|t| t.id == id).unwrap_or(0)
-}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -77,19 +40,11 @@ pub enum AppearanceMode {
 }
 
 impl AppearanceMode {
-    pub fn resolved_dark(self, system_theme: Option<egui::Theme>) -> bool {
+    fn resolved_dark(self, system_dark: Option<bool>) -> bool {
         match self {
-            Self::System => system_theme.unwrap_or(egui::Theme::Dark) == egui::Theme::Dark,
+            Self::System => system_dark.unwrap_or(true),
             Self::Light => false,
             Self::Dark => true,
-        }
-    }
-
-    fn preference(self) -> egui::ThemePreference {
-        match self {
-            Self::System => egui::ThemePreference::System,
-            Self::Light => egui::ThemePreference::Light,
-            Self::Dark => egui::ThemePreference::Dark,
         }
     }
 }
@@ -288,28 +243,8 @@ impl GuiPrefs {
         }
     }
 
-    pub fn theme_index(&self) -> usize {
-        theme_index(&self.theme)
-    }
-
-    pub fn resolved_dark(&self, ctx: &egui::Context) -> bool {
-        self.appearance.resolved_dark(ctx.system_theme())
-    }
-
-    pub fn palette_for(&self, dark: bool) -> Palette {
-        THEMES[self.theme_index()].palette_for(dark)
-    }
-
-    pub fn apply(&self, ctx: &egui::Context) {
-        ctx.options_mut(|options| options.fallback_theme = egui::Theme::Dark);
-        ctx.set_theme(self.appearance.preference());
-        theme::set_palette(self.palette_for(self.resolved_dark(ctx)));
-        theme::apply_style(ctx, self.compact);
-        ctx.set_zoom_factor(self.ui_scale);
-    }
-
-    pub fn set_theme(&mut self, index: usize) {
-        self.theme = THEMES[index.min(THEMES.len() - 1)].id.into();
+    pub fn resolved_dark(&self, system_dark: Option<bool>) -> bool {
+        self.appearance.resolved_dark(system_dark)
     }
 }
 
@@ -430,108 +365,19 @@ mod tests {
     }
 
     #[test]
-    fn system_appearance_tracks_input_while_manual_modes_keep_their_actual_visuals() {
-        for mode in [
-            AppearanceMode::System,
-            AppearanceMode::Light,
-            AppearanceMode::Dark,
+    fn system_appearance_tracks_platform_while_manual_modes_override_it() {
+        for (appearance, expected) in [
+            (AppearanceMode::System, [true, false, true]),
+            (AppearanceMode::Light, [false; 3]),
+            (AppearanceMode::Dark, [true; 3]),
         ] {
-            let ctx = egui::Context::default();
             let prefs = GuiPrefs {
-                appearance: mode,
+                appearance,
                 ..Default::default()
             };
-            for system_theme in [None, Some(egui::Theme::Light), Some(egui::Theme::Dark)] {
-                let dark = mode.resolved_dark(system_theme);
-                let mut actual = None;
-                let _ = ctx.run(
-                    egui::RawInput {
-                        system_theme,
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        prefs.apply(ctx);
-                        let style = ctx.style();
-                        actual = Some((prefs.resolved_dark(ctx), style.visuals.dark_mode));
-                        assert_eq!(style.visuals.panel_fill, prefs.palette_for(dark).background);
-                        assert_eq!(style.visuals.window_fill, prefs.palette_for(dark).card);
-                        assert_eq!(
-                            style.visuals.override_text_color,
-                            Some(prefs.palette_for(dark).ink)
-                        );
-                        assert_eq!(style.visuals.error_fg_color, prefs.palette_for(dark).error);
-                    },
-                );
-                assert_eq!(actual, Some((dark, dark)));
-            }
-        }
-    }
-
-    fn luminance(color: egui::Color32) -> f32 {
-        let linear = |v: u8| {
-            let v = f32::from(v) / 255.0;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        linear(color.r()) * 0.2126 + linear(color.g()) * 0.7152 + linear(color.b()) * 0.0722
-    }
-
-    fn contrast(a: egui::Color32, b: egui::Color32) -> f32 {
-        let a = luminance(a);
-        let b = luminance(b);
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
-
-    #[test]
-    fn both_modes_keep_legible_text_buttons_and_statuses_for_every_accent() {
-        for dark in [false, true] {
-            let neutral = THEMES[0].palette_for(dark);
-            for preset in &THEMES {
-                let palette = preset.palette_for(dark);
-                assert_eq!(palette.background, neutral.background);
-                assert_eq!(palette.card, neutral.card);
-                assert_eq!(palette.dark_mode, dark);
-                for foreground in [palette.ink, palette.muted] {
-                    for background in [
-                        palette.background,
-                        palette.card,
-                        palette.soft,
-                        palette.soft_hover,
-                    ] {
-                        assert!(
-                            contrast(foreground, background) >= 4.5,
-                            "{} dark={dark} text contrast {}",
-                            preset.id,
-                            contrast(foreground, background)
-                        );
-                    }
-                }
-                for background in [palette.primary, palette.primary_hover] {
-                    assert!(
-                        contrast(palette.on_primary, background) >= 4.5,
-                        "{} dark={dark} button contrast {}",
-                        preset.id,
-                        contrast(palette.on_primary, background)
-                    );
-                }
-                for foreground in [palette.primary, palette.error, palette.success] {
-                    assert!(
-                        contrast(foreground, palette.card) >= 4.5,
-                        "{} dark={dark} status contrast {}",
-                        preset.id,
-                        contrast(foreground, palette.card)
-                    );
-                }
-                assert!(contrast(palette.error, palette.rose) >= 4.5);
-                assert!(contrast(palette.primary, palette.soft_hover) >= 4.5);
-                assert!(if dark {
-                    luminance(palette.background) < 0.02
-                } else {
-                    luminance(palette.background) < 0.92
-                });
+            for (system_dark, expected) in [None, Some(false), Some(true)].into_iter().zip(expected)
+            {
+                assert_eq!(prefs.resolved_dark(system_dark), expected);
             }
         }
     }
@@ -588,21 +434,24 @@ mod tests {
 
     #[test]
     fn prefs_round_trip_without_credentials() {
-        let prefs = GuiPrefs {
-            theme: THEMES[2].id.into(),
-            background: Some(PathBuf::from("C:/pictures/wall.jpg")),
-            ..GuiPrefs::default()
-        };
-        let json = serde_json::to_string(&prefs).unwrap();
-        let back: GuiPrefs = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, prefs);
-        assert!(!json.contains("cookie"));
-        assert!(!json.contains("token"));
+        for theme in ["violet", "2233-pink", "tv-blue", "matcha", "sunset"] {
+            let prefs = GuiPrefs {
+                theme: theme.into(),
+                background: Some(PathBuf::from("C:/pictures/wall.jpg")),
+                ..GuiPrefs::default()
+            };
+            let json = serde_json::to_string(&prefs).unwrap();
+            let back: GuiPrefs = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.sanitized(), prefs);
+            assert!(!json.contains("cookie"));
+            assert!(!json.contains("token"));
+        }
     }
 
     #[test]
     fn update_settings_use_shared_keys_and_defaults() {
         let prefs: GuiPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(prefs.theme, "tv-blue");
         assert!(prefs.update.check_updates);
         assert!(!prefs.update.allow_pre_release);
         assert!(!prefs.update.auto_update);

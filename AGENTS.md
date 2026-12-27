@@ -168,14 +168,11 @@ paperwork when the user declines it; keep small approved edits within their
 stated scope. Preserve unrelated working-tree changes. Do not add aliases,
 compatibility shims, unrequested runtime processes or a second media engine.
 FFmpeg remains an in-process shared-library integration; do not add player
-integration or a downloader daemon. The GUI is native except for the approved
-captcha/verification flow: load its WebView only when that challenge is
-explicitly needed, never preload a hidden page or browser process at startup,
-and destroy it on success, cancellation, or timeout. If platform constraints
-require retaining it between challenge operations, pause it and verify low
-idle resource use; merely minimizing it is insufficient. Aria2 is the
-preferred future transfer engine, not an Alpha capability until implemented
-and qualified.
+integration or a downloader daemon. Keep the GUI native; do not embed a WebView,
+bundle a browser engine, or launch a browser to complete access challenges.
+Report verification requirements explicitly without bypassing them or importing
+browser credentials. Aria2 is the preferred future transfer engine, not an
+Alpha capability until implemented and qualified.
 
 <!-- TRELLIS:START -->
 # Trellis Instructions
