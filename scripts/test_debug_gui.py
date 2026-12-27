@@ -1,3 +1,6 @@
+import os
+import socket
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -9,7 +12,7 @@ class DebugGuiTests(unittest.TestCase):
         source = {"SystemRoot": "C:/Windows", "HTTP_PROXY": "http://bad.invalid",
                   "NO_PROXY": "*", "REQUEST_METHOD": "GET", "TOKEN": "do-not-inherit"}
         original = source.copy()
-        env = debug_gui.child_environment(Path("C:/repo"), Path("C:/session"), source)
+        env = debug_gui.child_environment(Path("C:/repo"), Path("C:/session"), source, windows=True)
         self.assertEqual(source, original)
         for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
             self.assertEqual(env[key], debug_gui.DEAD_PROXY)
@@ -18,9 +21,47 @@ class DebugGuiTests(unittest.TestCase):
         self.assertNotIn("REQUEST_METHOD", env)
         self.assertEqual(env["BILI_GUI_ISOLATED_DEBUG_DIR"], str(Path("C:/session/app")))
 
+    def test_linux_x11_debug_keeps_shared_desktop_and_profile_state_out(self):
+        host = Path("private-session")
+        source = {"DISPLAY": ":193", "XAUTHORITY": "private.Xauthority",
+                  "VK_ICD_FILENAMES": "/tmp/llvmpipe.json", "MESA_VK_WSI_DEBUG": "sw",
+                  "HOME": "/home/real", "XDG_CONFIG_HOME": "/real/config", "XDG_RUNTIME_DIR": "/real/runtime",
+                  "WAYLAND_DISPLAY": "wayland-0", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/real/bus",
+                  "https_proxy": "http://real.invalid", "no_proxy": "*", "TOKEN": "do-not-inherit"}
+        env = debug_gui.child_environment(Path("repo"), host, source, windows=False)
+        self.assertEqual(env["DISPLAY"], ":193")
+        self.assertEqual(env["XAUTHORITY"], str(Path(source["XAUTHORITY"]).resolve()))
+        self.assertEqual(env["VK_ICD_FILENAMES"], source["VK_ICD_FILENAMES"])
+        self.assertEqual(env["MESA_VK_WSI_DEBUG"], "sw")
+        self.assertEqual(env["HOME"], str(host / "home"))
+        self.assertEqual(env["XDG_RUNTIME_DIR"], str(host / "runtime"))
+        self.assertEqual(env["BILI_GUI_OFFLINE_REPLAY"], str(host / "responses.json"))
+        self.assertEqual(env["HTTPS_PROXY"], debug_gui.DEAD_PROXY)
+        for key in ("XDG_CONFIG_HOME", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+                    "https_proxy", "no_proxy", "TOKEN"):
+            self.assertNotIn(key, env)
+
+    @unittest.skipUnless(os.name == "posix", "requires a Unix display socket")
+    def test_linux_wayland_launch_uses_only_the_explicit_socket(self):
+        with tempfile.TemporaryDirectory() as temporary, socket.socket(socket.AF_UNIX) as server:
+            runtime = Path(temporary)
+            display = runtime / "wayland-test"
+            server.bind(str(display))
+            host = runtime / "profile"
+            source = {"XDG_RUNTIME_DIR": str(runtime), "WAYLAND_DISPLAY": display.name,
+                      "WAYLAND_SOCKET": "7", "XAUTHORITY": "/real/Xauthority"}
+            env = debug_gui.child_environment(Path("repo"), host, source, windows=False)
+            self.assertEqual(env["WAYLAND_DISPLAY"], str(display))
+            self.assertEqual(env["XDG_RUNTIME_DIR"], str(host / "runtime"))
+            for name in ("DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY"):
+                self.assertNotIn(name, env)
+            with self.assertRaisesRegex(ValueError, "not a live socket"):
+                debug_gui.child_environment(Path("repo"), host,
+                    {**source, "WAYLAND_DISPLAY": "missing"}, windows=False)
+
     def test_live_anonymous_launch_has_no_replay_or_debug_proxy(self):
         env = debug_gui.child_environment(Path("C:/repo"), Path("C:/session"),
-            {"SystemRoot": "C:/Windows", "TOKEN": "not-inherited"}, live_anonymous=True)
+            {"SystemRoot": "C:/Windows", "TOKEN": "not-inherited"}, windows=True, live_anonymous=True)
         self.assertNotIn("BILI_GUI_OFFLINE_REPLAY", env)
         self.assertNotIn("BILI_GUI_ISOLATED_DEBUG_DIR", env)
         self.assertNotIn("HTTP_PROXY", env)
@@ -30,7 +71,7 @@ class DebugGuiTests(unittest.TestCase):
     def test_live_launch_preserves_normal_proxy_configuration(self):
         env = debug_gui.child_environment(Path("C:/repo"), Path("C:/session"),
             {"SystemRoot": "C:/Windows", "HTTPS_PROXY": "http://127.0.0.1:8080", "NO_PROXY": "localhost"},
-            live_anonymous=True)
+            windows=True, live_anonymous=True)
         self.assertEqual(env["HTTPS_PROXY"], "http://127.0.0.1:8080")
         self.assertEqual(env["NO_PROXY"], "localhost")
         self.assertNotIn("BILI_GUI_OFFLINE_REPLAY", env)

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Open the production Windows GUI with private storage.
+"""Open the production GUI with private storage.
 
---live-anonymous uses real service responses with memory-only accounts.
+On Linux, set DISPLAY and XAUTHORITY for an existing private X server.
+On Windows, --live-anonymous uses real service responses with memory-only accounts.
 
 Build gui normally first. Generated responses, logs and receipts stay in target/.
 This script supplies data, not a second UI or a successful transfer simulation.
@@ -14,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import uuid
 
 TARGET = "x86_64-pc-windows-msvc"
@@ -130,6 +132,16 @@ def fixture_data() -> dict:
                         query["tids"] = channel
                     add("/x/web-interface/wbi/search/type", query, {"code": 0, "data": {
                         "result": [row], "page": page, "pagesize": 1, "numPages": 2, "numResults": 2}})
+    # ASCII replay for keyboard and category-filter tests without IME setup.
+    for category, aid, title in (({}, 9402, "未筛选的离线视频"),
+                                 ({"tids": 1}, 9401, "动画：离线分P视频")):
+        add("/x/web-interface/wbi/search/type",
+            {"search_type": "video", "keyword": "hub", "page": 1, **category},
+            {"code": 0, "data": {"result": [{"aid": aid, "title": title}],
+                                "page": 1, "pagesize": 1, "numResults": 1}})
+    add("/x/web-interface/wbi/search/type",
+        {"search_type": "video", "keyword": "offline-challenge", "page": 1},
+        {"code": 0, "data": {"v_voucher": "offline-test-only"}})
     add("/x/web-interface/nav", {}, {"code": 0, "data": {"isLogin": False, "wbi_img": {
         "img_url": "https://i0.hdslb.com/bfs/wbi/0123456789abcdef0123456789abcdef.png",
         "sub_url": "https://i0.hdslb.com/bfs/wbi/fedcba9876543210fedcba9876543210.png",
@@ -137,11 +149,31 @@ def fixture_data() -> dict:
     return {"schema_version": 1, "responses": responses}
 
 
-def child_environment(repo: Path, host: Path, environ, live_anonymous=False) -> dict:
-    env = {key: environ[key] for key in ("SystemRoot", "WINDIR", "SystemDrive") if key in environ}
+def child_environment(repo: Path, host: Path, environ, *, windows: bool, live_anonymous=False) -> dict:
+    if windows:
+        env = {key: environ[key] for key in ("SystemRoot", "WINDIR", "SystemDrive") if key in environ}
+        env["PATH"] = os.pathsep.join((str(repo / "target/native" / TARGET / "bin"),
+                                      str(Path(environ["SystemRoot"]) / "System32")))
+    else:
+        # Keep the chosen disposable display and the unpackaged build's loader path.
+        env = {key: environ[key] for key in ("DISPLAY", "LD_LIBRARY_PATH", "VK_DRIVER_FILES", "VK_ICD_FILENAMES",
+                                            "MESA_VK_WSI_DEBUG", "MESA_VK_WSI_PRESENT_MODE",
+                                            "BILI_GUI_RENDER_DIAGNOSTICS") if key in environ}
+        if not env.get("DISPLAY") and environ.get("WAYLAND_DISPLAY"):
+            socket = Path(environ["WAYLAND_DISPLAY"])
+            if not socket.is_absolute():
+                runtime = environ.get("XDG_RUNTIME_DIR")
+                if not runtime:
+                    raise ValueError("a relative WAYLAND_DISPLAY needs XDG_RUNTIME_DIR")
+                socket = Path(runtime) / socket
+            if not socket.is_socket():
+                raise ValueError("WAYLAND_DISPLAY is not a live socket")
+            env["WAYLAND_DISPLAY"] = str(socket.absolute())
+        if env.get("DISPLAY") and environ.get("XAUTHORITY"):
+            env["XAUTHORITY"] = str(Path(environ["XAUTHORITY"]).resolve())
+        env.update({"PATH": os.defpath, "TMPDIR": str(host / "tmp"),
+                    "XDG_RUNTIME_DIR": str(host / "runtime")})
     env.update({
-        "PATH": os.pathsep.join((str(repo / "target/native" / TARGET / "bin"),
-                                 str(Path(environ["SystemRoot"]) / "System32"))),
         "HOME": str(host / "home"), "USERPROFILE": str(host / "home"),
         "APPDATA": str(host / "home/AppData/Roaming"),
         "LOCALAPPDATA": str(host / "home/AppData/Local"),
@@ -165,18 +197,33 @@ def main() -> int:
     repo = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, default=repo / "target/gui-debug")
+    parser.add_argument("--binary", type=Path,
+                        help="Override the GUI executable (Linux: target/debug/gui; Windows: MSVC release gui.exe)")
     parser.add_argument("--generate-only", action="store_true")
     parser.add_argument("--live-anonymous", action="store_true",
-                        help="Use real network responses, fresh private storage and memory-only accounts; no replay")
+                        help="Windows only: use real network responses, fresh private storage and memory-only accounts")
     parser.add_argument("--network-probe", type=Path,
                         help="Optional local-only transport probe executable; failure prevents launch")
     args = parser.parse_args()
+    windows = os.name == "nt"
+    if args.live_anonymous and not windows:
+        parser.error("live anonymous launch requires native Windows")
     if args.live_anonymous and (args.generate_only or args.network_probe):
         parser.error("live anonymous launch cannot generate replay or run an offline proxy probe")
     work = args.directory.resolve()
     if not work.is_relative_to((repo / "target").resolve()):
         parser.error("generated debug output must stay under the repository target directory")
+    default_entry = f"{TARGET}/release/gui.exe" if windows else "debug/gui"
+    entry = args.binary.resolve() if args.binary else repo / "target" / default_entry
+    if not args.generate_only:
+        if not windows and sys.platform != "linux":
+            parser.error("GUI launch requires native Windows or Linux")
+        if not windows and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            parser.error("select a private X11 or Wayland display before launching on Linux")
+        if not entry.is_file():
+            parser.error(f"GUI executable not found: {entry}; build gui first or pass --binary")
     host = work / "sessions" / uuid.uuid4().hex
+    host.mkdir(parents=True, mode=0o700)
     for part in ("home/AppData/Roaming", "home/AppData/Local", "tmp"):
         (host / part).mkdir(parents=True, exist_ok=False)
     if not args.live_anonymous:
@@ -184,25 +231,29 @@ def main() -> int:
     if args.generate_only:
         print(host / "responses.json")
         return 0
-    if os.name != "nt":
-        parser.error("this visible GUI launch recipe requires native Windows")
-    entry = repo / "target" / TARGET / "release/gui.exe"
-    env = child_environment(repo, host, os.environ, args.live_anonymous)
+    if not windows:
+        (host / "runtime").mkdir(mode=0o700)
+    env = child_environment(repo, host, os.environ, windows=windows, live_anonymous=args.live_anonymous)
+    creationflags = subprocess.CREATE_NO_WINDOW if windows else 0
     if args.network_probe:
         probe = subprocess.run([str(args.network_probe.resolve())], env=env, cwd=host,
                                capture_output=True, text=True, timeout=15,
-                               creationflags=subprocess.CREATE_NO_WINDOW)
+                               creationflags=creationflags)
         (host / "proxy-check.log").write_text(probe.stdout + probe.stderr, encoding="utf-8")
         if probe.returncode:
             raise SystemExit("Network isolation probe failed; GUI was not launched")
+    with entry.open("rb") as binary:
+        sha256 = hashlib.file_digest(binary, "sha256").hexdigest()
     with (host / "stdout.log").open("wb") as out, (host / "stderr.log").open("wb") as err:
         process = subprocess.Popen([str(entry)], env=env, cwd=host, stdin=subprocess.DEVNULL,
-                                   stdout=out, stderr=err, creationflags=subprocess.CREATE_NO_WINDOW)
+                                   stdout=out, stderr=err, creationflags=creationflags,
+                                   start_new_session=not windows)
     receipt = {"pid": process.pid, "entry": str(entry), "host": str(host), "root": str(host / "app"),
-               "sha256": hashlib.sha256(entry.read_bytes()).hexdigest(),
+               "sha256": sha256,
                "ui": "production main/App/Bridge/Core",
                "network": "live service; no replay" if args.live_anonymous else "closed loopback proxy + Core replay",
-               "accounts": "MemoryOnly", "scenario_inputs": ["你好"] if args.live_anonymous else ["你好", "ss9001", "ep9101", "av9401", "av9402"]}
+               "accounts": "MemoryOnly", "scenario_inputs": ["你好"] if args.live_anonymous else [
+                   "你好", "hub", "ss9001", "ep9101", "av9401", "av9402", "offline-challenge"]}
     content = json.dumps(receipt, indent=2)
     (host / "launch.json").write_text(content, encoding="utf-8")
     (work / "current-launch.json").write_text(content, encoding="utf-8")
