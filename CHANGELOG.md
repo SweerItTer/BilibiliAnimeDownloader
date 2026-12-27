@@ -67,9 +67,10 @@
 
 ### 📦 Build/Packaging
 
-- Limit GUI Tokio features to required runtime operations so full Windows workspace builds keep the core Rust dylib within MSVC's import-library object limit.
+- Use release code generation for Windows CI tests to stay within MSVC's import-library object limit without dropping either Core library format.
 - Package the GUI with the shared versioned layout, a product-specific descriptor and a static GUI-subsystem bootstrap. Inspect the actual PE subsystem, GUI system dependencies and full source/license/native closure; preserve long Windows font/license paths during staging and cleanup.
 - Fingerprint native compiler version output as bytes so localized MSVC diagnostics do not fail the FFmpeg source build when their encoding differs from Python's locale.
+- Use system XCB and xkbcommon libraries for Linux GUI builds and package checks, without adding those dependencies to the CLI.
 - Remove WebView2 and its license payload from the Windows GUI. Check that the Windows archive has no bundled browser runtime.
 - Stage Linux and Windows CLI builds with their matching FFmpeg source and product-only checksums.
 - Emit a `bili-update-cli-<target>.json` descriptor beside each CLI package, check it against the packaged CLI's own `--json doctor` identity, and cover it in the product checksums.

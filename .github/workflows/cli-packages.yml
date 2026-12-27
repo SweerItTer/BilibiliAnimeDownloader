@@ -137,6 +137,11 @@ jobs:
           rustup run "$channel" cargo fmt --version
           rustup run "$channel" cargo clippy --version
           test -e /usr/local/bin/python || ln -s /usr/local/bin/python3 /usr/local/bin/python
+      - name: Install native GPUI link dependencies
+        if: runner.os == 'Linux' && needs.scope.outputs.run_gui == 'true'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libxkbcommon-x11-dev
       - name: Set corpus fixture directory (Linux)
         if: runner.os == 'Linux' && needs.scope.outputs.run_cli == 'true'
         run: echo "BILI_MEDIA_FIXTURES=$GITHUB_WORKSPACE/target/media-fixtures" >> "$GITHUB_ENV"
@@ -228,15 +233,16 @@ jobs:
       - name: Lint locked GUI package
         if: needs.scope.outputs.scope == 'gui'
         run: cargo clippy -p gui --all-targets --locked --target ${{ matrix.target }} -- -D warnings
+      # Use release codegen on Windows to keep the SDK import library within the MSVC object limit.
       - name: Run locked workspace tests with required media corpus
         if: needs.scope.outputs.scope == 'full'
-        run: cargo test --workspace --all-targets --locked --target ${{ matrix.target }}
+        run: cargo test --workspace --all-targets --locked --target ${{ matrix.target }} ${{ runner.os == 'Windows' && '--release' || '' }}
       - name: Run locked CLI package tests
         if: needs.scope.outputs.scope == 'cli'
-        run: cargo test -p core-cli -p bili_core -p core-bootstrap --all-targets --locked --target ${{ matrix.target }}
+        run: cargo test -p core-cli -p bili_core -p core-bootstrap --all-targets --locked --target ${{ matrix.target }} ${{ runner.os == 'Windows' && '--release' || '' }}
       - name: Run locked GUI package tests
         if: needs.scope.outputs.scope == 'gui'
-        run: cargo test -p gui --all-targets --locked --target ${{ matrix.target }}
+        run: cargo test -p gui --all-targets --locked --target ${{ matrix.target }} ${{ runner.os == 'Windows' && '--release' || '' }}
       - name: Verify packaging policies
         if: needs.scope.outputs.run_cli == 'true'
         run: python -m unittest discover -s scripts -p "test_*.py"
@@ -405,9 +411,9 @@ jobs:
         with:
           name: ${{ matrix.gui_artifact }}
           path: gui
-      - name: Install Linux package inspection tools
+      - name: Install Linux GUI runtime and package inspection tools
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y binutils patchelf
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends binutils patchelf libxkbcommon-x11-0
       - name: Initialize MSVC inspection tools
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1

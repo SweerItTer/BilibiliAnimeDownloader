@@ -3,7 +3,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-from verify_package import has_forbidden_native_options, inspect_windows, parse_windows_dependencies, validate_package_files
+from verify_package import (
+    has_forbidden_native_options, inspect_linux, inspect_windows,
+    parse_windows_dependencies, validate_package_files,
+)
 
 
 class NativeConfigurationPolicyTests(unittest.TestCase):
@@ -42,6 +45,45 @@ class NativeConfigurationPolicyTests(unittest.TestCase):
                         f"!CONFIG_{name}=yes\n#define CONFIG_{name} 0\nCONFIG_{name}=yes\n"
                     )
                 )
+
+
+class LinuxDependencyPolicyTests(unittest.TestCase):
+    def test_only_gui_executable_can_load_its_known_desktop_dependencies(self):
+        gui_imports = (
+            "libxcb.so.1", "libxkbcommon.so.0", "libxkbcommon-x11.so.0", "libxcb-xkb.so.1",
+            "libXau.so.6", "libXdmcp.so.6", "libbsd.so.0", "libmd.so.0",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            app = root / "bin/bili"
+            app.parent.mkdir()
+            app.touch()
+            lib = root / "lib"
+            lib.mkdir()
+            for name in ("libavformat.so.62", "libavcodec.so.62", "libavutil.so.60"):
+                (lib / name).touch()
+            imports = {app: gui_imports}
+
+            def inspect_elf(command, env, cwd):
+                file = Path(command[-1])
+                if command[0] == "readelf":
+                    return "Library runpath: [$ORIGIN/../lib]" if file == app else "Library runpath: [$ORIGIN]"
+                return "\n".join(
+                    f"{name} => /usr/lib/x86_64-linux-gnu/{name} (0x123)"
+                    for name in imports.get(file, ())
+                )
+
+            with mock.patch("verify_package.run", side_effect=inspect_elf):
+                inspect_linux(root, {}, product="gui")
+                with self.assertRaisesRegex(ValueError, r"unapproved non-package Linux dependency: libxcb\.so\.1"):
+                    inspect_linux(root, {})
+                imports[app] += ("libcef.so",)
+                with self.assertRaisesRegex(ValueError, r"unapproved non-package Linux dependency: libcef\.so"):
+                    inspect_linux(root, {}, product="gui")
+                imports[app] = gui_imports
+                imports[lib / "libavcodec.so.62"] = ("libxcb.so.1",)
+                with self.assertRaisesRegex(ValueError, r"unapproved non-package Linux dependency: libxcb\.so\.1"):
+                    inspect_linux(root, {}, product="gui")
 
 
 class WindowsDependencyParsingTests(unittest.TestCase):

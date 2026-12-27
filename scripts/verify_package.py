@@ -29,6 +29,11 @@ from package_metadata import (
 
 ROOT = Path(__file__).resolve().parents[1]
 SYSTEM_LINUX = re.compile(r"^(?:libc\.so\.6|libm\.so\.6|libgcc_s\.so\.1|libpthread\.so\.0|libdl\.so\.2|librt\.so\.1|libutil\.so\.1|libresolv\.so\.2|ld-linux-x86-64\.so\.2)$")
+# GPUI's XCB/XKB imports and their transitive Ubuntu 22.04 dependencies.
+LINUX_GUI_SYSTEM = {
+    "libxcb.so.1", "libxkbcommon.so.0", "libxkbcommon-x11.so.0", "libxcb-xkb.so.1",
+    "libXau.so.6", "libXdmcp.so.6", "libbsd.so.0", "libmd.so.0",
+}
 FORBIDDEN_NAMES = {
     "ffmpeg", "ffmpeg.exe", "ffprobe", "ffprobe.exe", "aria2c", "mpv", "vlc", "mplayer",
     "webview2loader.dll", "msedge.dll", "msedge_elf.dll", "embeddedbrowserwebview.dll",
@@ -357,7 +362,7 @@ def run(command, env, cwd, *, encoding=None, deadline=None):
     return result.stdout + result.stderr
 
 
-def inspect_linux(root, env, executable="bin/bili"):
+def inspect_linux(root, env, executable="bin/bili", *, product="cli"):
     app = root / executable
     dynamic = run(["readelf", "-d", str(app)], env, root)
     if "$ORIGIN/../lib" not in dynamic:
@@ -372,6 +377,7 @@ def inspect_linux(root, env, executable="bin/bili"):
     for file in files:
         if file.is_symlink():
             continue
+        gui_payload = product == "gui" and file == app
         ldd = run(["ldd", str(file)], env, root)
         if "not found" in ldd:
             raise ValueError(f"unresolved runtime dependency in {file.name}: {ldd}")
@@ -383,7 +389,7 @@ def inspect_linux(root, env, executable="bin/bili"):
             if name in package_libs:
                 if not Path(resolved).resolve().is_relative_to((root / "lib").resolve()):
                     raise ValueError(f"{name} resolved outside package: {resolved}")
-            elif not SYSTEM_LINUX.fullmatch(name):
+            elif not SYSTEM_LINUX.fullmatch(name) and not (gui_payload and name in LINUX_GUI_SYSTEM):
                 raise ValueError(f"unapproved non-package Linux dependency: {name} -> {resolved}")
         if file != app:
             rpath = run(["readelf", "-d", str(file)], env, root)
@@ -1517,7 +1523,7 @@ def main():
         for name in ("HOME", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME"):
             Path(env[name]).mkdir(mode=0o700, parents=True, exist_ok=True)
         if args.target == "x86_64-unknown-linux-gnu":
-            inspect_linux(payload, inspect_env)
+            inspect_linux(payload, inspect_env, product=args.product)
             inspect_linux_bootstrap(root, inspect_env)
         else:
             inspect_windows(payload, inspect_env, product=args.product)
