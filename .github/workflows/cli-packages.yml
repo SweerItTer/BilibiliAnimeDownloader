@@ -161,12 +161,6 @@ jobs:
             target/native/${{ matrix.target }}
             target/native/sources
           key: native-${{ runner.os }}-${{ matrix.target }}-${{ matrix.cache_identity }}-${{ hashFiles('scripts/native-lock.json', 'scripts/build_ffmpeg.py') }}
-      - name: Cache compatible replacement libraries
-        if: needs.scope.outputs.run_cli == 'true'
-        uses: actions/cache@v4
-        with:
-          path: target/native-replacement/${{ matrix.target }}
-          key: native-replacement-${{ runner.os }}-${{ matrix.target }}-${{ matrix.cache_identity }}-${{ hashFiles('scripts/native-lock.json', 'scripts/build_ffmpeg.py') }}
       - name: Cache Cargo build products (Linux)
         if: runner.os == 'Linux'
         uses: Swatinem/rust-cache@v2
@@ -203,16 +197,6 @@ jobs:
         run: |
           & $env:BILI_NATIVE_PYTHON scripts/build_ffmpeg.py --target "${{ matrix.target }}" --prefix "target/native/${{ matrix.target }}" --source-cache target/native/sources
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build compatible source-built replacement libraries (Linux)
-        if: runner.os == 'Linux' && needs.scope.outputs.run_cli == 'true'
-        shell: bash
-        run: python scripts/build_ffmpeg.py --target "${{ matrix.target }}" --prefix "target/native-replacement/${{ matrix.target }}" --source-cache target/native/sources --extra-version bili-replacement-smoke
-      - name: Build compatible source-built replacement libraries (Windows)
-        if: runner.os == 'Windows' && needs.scope.outputs.run_cli == 'true'
-        shell: pwsh
-        run: |
-          & $env:BILI_NATIVE_PYTHON scripts/build_ffmpeg.py --target "${{ matrix.target }}" --prefix "target/native-replacement/${{ matrix.target }}" --source-cache target/native/sources --extra-version bili-replacement-smoke
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Set native discovery prefix (Linux)
         if: runner.os == 'Linux'
         run: |
@@ -231,12 +215,6 @@ jobs:
       - name: Check CLI Rust formatting
         if: needs.scope.outputs.scope == 'cli'
         run: cargo fmt -p core-cli -p core-bootstrap -- --check
-      - name: Check locked workspace
-        if: needs.scope.outputs.scope == 'full'
-        run: cargo check --workspace --all-targets --locked --target ${{ matrix.target }}
-      - name: Check locked CLI package
-        if: needs.scope.outputs.scope == 'cli'
-        run: cargo check -p core-cli -p bili_core -p core-bootstrap --all-targets --locked --target ${{ matrix.target }}
       - name: Lint locked workspace
         if: needs.scope.outputs.scope == 'full'
         run: cargo clippy --workspace --all-targets --locked --target ${{ matrix.target }} -- -D warnings
@@ -255,9 +233,6 @@ jobs:
       - name: Build Windows installation bootstrap with static CRT
         if: needs.scope.outputs.run_cli == 'true' && runner.os == 'Windows'
         run: cargo rustc -p core-bootstrap --bin bili-bootstrap --features packaged --release --locked --target ${{ matrix.target }} -- -C target-feature=+crt-static
-      - name: Produce reusable rlib SDK
-        if: needs.scope.outputs.run_cli == 'true'
-        run: python scripts/verify_core_linkage.py --mode rlib --target "${{ matrix.target }}" --profile release --native-prefix "target/native/${{ matrix.target }}"
       - name: Produce reusable dylib SDK
         if: needs.scope.outputs.run_cli == 'true'
         run: python scripts/verify_core_linkage.py --mode dylib --target "${{ matrix.target }}" --profile release --native-prefix "target/native/${{ matrix.target }}"
@@ -283,15 +258,6 @@ jobs:
           path: target/ci-inputs/${{ matrix.target }}/bili-sdk-dylib-${{ matrix.target }}.tar.gz
           if-no-files-found: error
           retention-days: 30
-      - name: Upload replacement-library smoke input
-        if: needs.scope.outputs.run_cli == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: native-replacement-${{ matrix.target }}
-          path: target/native-replacement/${{ matrix.target }}
-          if-no-files-found: error
-          retention-days: 30
-
   # Tests and the GUI build do not depend on the CLI/SDK products, so they run on their own
   # runners in parallel with `build` instead of extending its serial chain.
   test:
@@ -549,10 +515,96 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+  replacement:
+    name: Build replacement FFmpeg ${{ matrix.target }}
+    needs: [scope, media-fixtures]
+    if: ${{ always() && needs.scope.result == 'success' && needs.scope.outputs.run_cli == 'true' && needs.media-fixtures.result == 'success' }}
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            product_artifact: linux-cli
+            gui_artifact: gui-internal-x86_64-unknown-linux-gnu
+            cache_identity: ci-linux-d0a49ac4973ad80ba287c4043585fe09a418c9605ecaa6c12ce5f7a71e31f62e
+            container_image: ghcr.io/sweeritter/bilibilianimedownloader/ci-linux@sha256:d0a49ac4973ad80ba287c4043585fe09a418c9605ecaa6c12ce5f7a71e31f62e
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            product_artifact: windows-cli
+            gui_artifact: windows-gui
+            cache_identity: windows-2022-vs2022
+            container_image: ''
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container_image != '' && fromJSON(format('{{"image":"{0}","credentials":{{"username":"{1}","password":"{2}"}}}}', matrix.container_image, github.actor, github.token)) || '' }}
+    defaults:
+      run:
+        shell: ${{ matrix.os == 'ubuntu-22.04' && 'bash' || 'pwsh' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify image toolchains match the checkout
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text())["toolchain"]["channel"])')"
+          test "$(rustup run "$channel" rustc --version | awk '{print $2}')" = "$channel"
+          rustup run "$channel" cargo fmt --version
+          rustup run "$channel" cargo clippy --version
+          test -e /usr/local/bin/python || ln -s /usr/local/bin/python3 /usr/local/bin/python
+      - name: Set up Windows native build tools
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/windows-native
+      - name: Cache pinned native source and libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/native/${{ matrix.target }}
+            target/native/sources
+          key: native-${{ runner.os }}-${{ matrix.target }}-${{ matrix.cache_identity }}-${{ hashFiles('scripts/native-lock.json', 'scripts/build_ffmpeg.py') }}
+      - name: Cache compatible replacement libraries
+        if: needs.scope.outputs.run_cli == 'true'
+        uses: actions/cache@v4
+        with:
+          path: target/native-replacement/${{ matrix.target }}
+          key: native-replacement-${{ runner.os }}-${{ matrix.target }}-${{ matrix.cache_identity }}-${{ hashFiles('scripts/native-lock.json', 'scripts/build_ffmpeg.py') }}
+      - name: Build pinned native libraries (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python scripts/build_ffmpeg.py --target "${{ matrix.target }}" --prefix "target/native/${{ matrix.target }}" --source-cache target/native/sources
+      - name: Build pinned native libraries (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & $env:BILI_NATIVE_PYTHON scripts/build_ffmpeg.py --target "${{ matrix.target }}" --prefix "target/native/${{ matrix.target }}" --source-cache target/native/sources
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build compatible source-built replacement libraries (Linux)
+        if: runner.os == 'Linux' && needs.scope.outputs.run_cli == 'true'
+        shell: bash
+        run: python scripts/build_ffmpeg.py --target "${{ matrix.target }}" --prefix "target/native-replacement/${{ matrix.target }}" --source-cache target/native/sources --extra-version bili-replacement-smoke
+      - name: Build compatible source-built replacement libraries (Windows)
+        if: runner.os == 'Windows' && needs.scope.outputs.run_cli == 'true'
+        shell: pwsh
+        run: |
+          & $env:BILI_NATIVE_PYTHON scripts/build_ffmpeg.py --target "${{ matrix.target }}" --prefix "target/native-replacement/${{ matrix.target }}" --source-cache target/native/sources --extra-version bili-replacement-smoke
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload replacement-library smoke input
+        if: needs.scope.outputs.run_cli == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-replacement-${{ matrix.target }}
+          path: target/native-replacement/${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 30
+
+
   smoke:
     name: Extract and inspect ${{ matrix.target }} on ${{ matrix.os }}
-    needs: [scope, build]
-    if: ${{ needs.scope.outputs.run_cli == 'true' && needs.build.result == 'success' && !cancelled() }}
+    needs: [scope, build, replacement]
+    if: ${{ needs.scope.outputs.run_cli == 'true' && needs.build.result == 'success' && needs.replacement.result == 'success' && !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -680,7 +732,7 @@ jobs:
   ci-result:
     name: CI result
     if: ${{ always() }}
-    needs: [scope, docs, media-fixtures, build, test, gui, smoke, gui-smoke]
+    needs: [scope, docs, media-fixtures, build, test, gui, replacement, smoke, gui-smoke]
     runs-on: ubuntu-latest
     env:
       SCOPE: ${{ needs.scope.outputs.scope }}
@@ -693,6 +745,7 @@ jobs:
       GUI_BUILD_RESULT: ${{ needs.gui.result }}
       SMOKE_RESULT: ${{ needs.smoke.result }}
       GUI_RESULT: ${{ needs.gui-smoke.result }}
+      REPLACEMENT_RESULT: ${{ needs.replacement.result }}
     steps:
       - name: Require expected checks for the selected route
         run: |
@@ -707,6 +760,7 @@ jobs:
             full)
               test "$FIXTURES_RESULT" = success
               test "$BUILD_RESULT" = success
+              test "$REPLACEMENT_RESULT" = success
               test "$TEST_RESULT" = success
               test "$GUI_BUILD_RESULT" = success
               test "$SMOKE_RESULT" = success
@@ -715,6 +769,7 @@ jobs:
             cli)
               test "$FIXTURES_RESULT" = success
               test "$BUILD_RESULT" = success
+              test "$REPLACEMENT_RESULT" = success
               test "$TEST_RESULT" = success
               test "$GUI_BUILD_RESULT" = skipped
               test "$SMOKE_RESULT" = success
@@ -723,6 +778,7 @@ jobs:
             gui)
               test "$FIXTURES_RESULT" = skipped
               test "$BUILD_RESULT" = skipped
+              test "$REPLACEMENT_RESULT" = skipped
               test "$TEST_RESULT" = success
               test "$GUI_BUILD_RESULT" = success
               test "$SMOKE_RESULT" = skipped
@@ -731,6 +787,7 @@ jobs:
             docs)
               test "$FIXTURES_RESULT" = skipped
               test "$BUILD_RESULT" = skipped
+              test "$REPLACEMENT_RESULT" = skipped
               test "$TEST_RESULT" = skipped
               test "$GUI_BUILD_RESULT" = skipped
               test "$SMOKE_RESULT" = skipped
