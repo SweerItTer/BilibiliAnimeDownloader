@@ -900,6 +900,20 @@ impl App {
                 cx,
                 |app| app.prefs.confirm_close = !app.prefs.confirm_close,
             )))
+            .child(row().child(self.toggle(
+                "check-clipboard",
+                "检查剪切板中的 B 站链接",
+                self.prefs.check_clipboard,
+                cx,
+                |app| app.prefs.check_clipboard = !app.prefs.check_clipboard,
+            )))
+            .child(row().child(self.toggle(
+                "list-collapsed",
+                "列表默认折叠",
+                self.prefs.list_collapsed,
+                cx,
+                |app| app.prefs.list_collapsed = !app.prefs.list_collapsed,
+            )))
     }
 
     pub(super) fn render_about(

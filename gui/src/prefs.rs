@@ -1,5 +1,6 @@
 //! Shell-owned presentation preferences. Never stores credentials or QR data.
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 pub struct ThemePreset {
@@ -99,6 +100,12 @@ pub struct GuiPrefs {
     pub ui_scale: f32,
     pub start_page: StartPage,
     pub confirm_close: bool,
+    /// Read the clipboard for a Bilibili link only when the window gains focus.
+    pub check_clipboard: bool,
+    /// Queue groups start collapsed unless the user expanded them before.
+    pub list_collapsed: bool,
+    /// Per-group expanded state, keyed by the group's source reference.
+    pub expanded: BTreeMap<String, bool>,
     /// Opt-in marker only: the credential itself lives in the OS keyring.
     pub remember_login: bool,
     pub output: Option<PathBuf>,
@@ -131,6 +138,9 @@ impl Default for GuiPrefs {
             compact: false,
             ui_scale: 1.0,
             start_page: StartPage::Discover,
+            check_clipboard: false,
+            list_collapsed: true,
+            expanded: BTreeMap::new(),
             confirm_close: true,
             remember_login: false,
             output: None,
@@ -413,6 +423,25 @@ mod tests {
             .default_download_rate_mib,
             MAX_DOWNLOAD_RATE_MIB
         );
+    }
+
+    #[test]
+    fn queue_preferences_default_and_round_trip() {
+        let older: GuiPrefs = serde_json::from_str("{}").unwrap();
+        assert!(!older.check_clipboard);
+        assert!(older.list_collapsed);
+        assert!(older.expanded.is_empty());
+        let prefs = GuiPrefs {
+            check_clipboard: true,
+            list_collapsed: false,
+            expanded: BTreeMap::from([("Bangumi(1)".into(), true)]),
+            ..Default::default()
+        };
+        let restored: GuiPrefs =
+            serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert!(restored.check_clipboard);
+        assert!(!restored.list_collapsed);
+        assert_eq!(restored.expanded.get("Bangumi(1)"), Some(&true));
     }
 
     #[test]
