@@ -8,7 +8,7 @@ use crate::{
     backend::{
         self, AdmissionReceipt, AdmissionRequest, Operation, Outcome, PrepareInput, PreparedItem,
     },
-    prefs::{sanitize_download_rate, MAX_DOWNLOAD_RATE_MIB},
+    prefs::sanitize_download_rate,
 };
 use bili_core::{
     AuthSnapshot, Availability, BatchSettings, BrowseConditions, BrowseQuery, CandidatePage,
@@ -24,13 +24,111 @@ use gpui::{
 use gpui_component::{
     input::{Input, InputEvent, InputState},
     scroll::Scrollbar,
-    StyledExt,
+    select::{Select, SelectEvent, SelectItem, SelectState},
+    switch::Switch,
+    tooltip::Tooltip,
+    Disableable, StyledExt,
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, LazyLock},
 };
+
+static TABULAR_NUMERALS: LazyLock<gpui::FontFeatures> =
+    LazyLock::new(|| gpui::FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+const MAX_RATE_VALUE: f64 = 10_240.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RateUnit {
+    KiBPerSec,
+    MiBPerSec,
+    GiBPerSec,
+    Kbps,
+    Mbps,
+}
+
+impl RateUnit {
+    const ALL: [Self; 5] = [
+        Self::KiBPerSec,
+        Self::MiBPerSec,
+        Self::GiBPerSec,
+        Self::Kbps,
+        Self::Mbps,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::KiBPerSec => "KiB/s",
+            Self::MiBPerSec => "MiB/s",
+            Self::GiBPerSec => "GiB/s",
+            Self::Kbps => "kbps",
+            Self::Mbps => "Mbps",
+        }
+    }
+
+    fn preference_key(self) -> &'static str {
+        match self {
+            Self::KiBPerSec => "KiBPerSec",
+            Self::MiBPerSec => "MiBPerSec",
+            Self::GiBPerSec => "GiBPerSec",
+            Self::Kbps => "Kbps",
+            Self::Mbps => "Mbps",
+        }
+    }
+
+    fn bytes_per_unit(self) -> f64 {
+        match self {
+            Self::KiBPerSec => 1_024.0,
+            Self::MiBPerSec => 1_048_576.0,
+            Self::GiBPerSec => 1_073_741_824.0,
+            Self::Kbps => 125_000.0,
+            Self::Mbps => 125_000_000.0,
+        }
+    }
+}
+
+impl SelectItem for RateUnit {
+    type Value = Self;
+
+    fn title(&self) -> SharedString {
+        self.label().into()
+    }
+
+    fn value(&self) -> &Self::Value {
+        self
+    }
+}
+
+fn rate_bytes_per_sec(value: f64, unit: RateUnit) -> Option<u64> {
+    if !value.is_finite() || value <= 0.0 {
+        return None;
+    }
+    let bytes = value * unit.bytes_per_unit();
+    // Float-to-integer casts saturate at u64::MAX.
+    Some(bytes.max(1.0) as u64)
+}
+
+fn default_dialog_rate(mib: f64, unit_key: &str) -> (f64, RateUnit) {
+    let unit = RateUnit::ALL
+        .into_iter()
+        .find(|unit| unit.preference_key() == unit_key)
+        .unwrap_or(RateUnit::MiBPerSec);
+    let value = mib * RateUnit::MiBPerSec.bytes_per_unit() / unit.bytes_per_unit();
+    // Keep the saved limit when the preferred unit cannot represent it within the input range.
+    if value <= MAX_RATE_VALUE {
+        (value, unit)
+    } else {
+        (mib, RateUnit::MiBPerSec)
+    }
+}
+
+fn common_category(categories: impl IntoIterator<Item = SearchCategory>) -> Option<SearchCategory> {
+    let mut categories = categories.into_iter();
+    let category = categories.next()?;
+    (category != SearchCategory::All && categories.all(|other| other == category))
+        .then_some(category)
+}
 
 #[derive(Clone)]
 enum Listing {
@@ -252,6 +350,8 @@ struct Config {
     rows: Vec<ConfigRow>,
     directory: String,
     rate: String,
+    rate_unit: RateUnit,
+    advanced: bool,
     save_default: bool,
     sidecars: SidecarPolicy,
     account: Account,
@@ -279,12 +379,14 @@ impl Config {
         intent
     }
 
-    fn new(intent: Intent, directory: String, rate: String) -> Self {
+    fn new(intent: Intent, directory: String, rate: f64, rate_unit: RateUnit) -> Self {
         Self {
             intent,
             rows: Vec::new(),
             directory,
-            rate,
+            rate: rate.to_string(),
+            rate_unit,
+            advanced: false,
             save_default: false,
             sidecars: SidecarPolicy::default(),
             account: Account::Current,
@@ -392,7 +494,7 @@ impl Config {
     fn requests(&self, profile: Option<String>, rate: f64) -> Vec<AdmissionRequest> {
         let batch = BatchSettings {
             id: format!("gui-{}", JobId::new()),
-            rate_limit: (rate > 0.0).then_some((rate * 1_048_576.0).max(1.0) as u64),
+            rate_limit: rate_bytes_per_sec(rate, self.rate_unit),
         };
         let mut requests = Vec::with_capacity(self.chosen_count());
         for row in &self.rows {
@@ -460,6 +562,7 @@ pub(super) struct DiscoverView {
     page_number: Entity<InputState>,
     directory: Entity<InputState>,
     rate: Entity<InputState>,
+    rate_unit: Entity<SelectState<Vec<RateUnit>>>,
     category: SearchCategory,
     sort: SearchSort,
     channel: Option<u32>,
@@ -484,7 +587,7 @@ pub(super) struct DiscoverView {
     retry: Option<ReadRequest>,
     cancelled: bool,
     submitting: bool,
-    default_pending: Option<PathBuf>,
+    default_pending: Option<(SearchCategory, PathBuf)>,
     message: Option<String>,
 }
 
@@ -494,7 +597,19 @@ impl DiscoverView {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入关键词，或粘贴链接 / 编号"));
         let page_number = cx.new(|cx| InputState::new(window, cx).placeholder("页码"));
         let directory = cx.new(|cx| InputState::new(window, cx).placeholder("输入绝对路径"));
-        let rate = cx.new(|cx| InputState::new(window, cx).placeholder("0 不限速"));
+        let rate = cx.new(|cx| InputState::new(window, cx).placeholder("0"));
+        let rate_unit = cx.new(|cx| SelectState::new(RateUnit::ALL.to_vec(), None, window, cx));
+        cx.subscribe(&rate_unit, |app, _, event, cx| {
+            if let (Some(config), SelectEvent::Confirm(Some(unit))) =
+                (&mut app.discover.config, event)
+            {
+                config.rate_unit = *unit;
+                app.prefs.rate_unit = unit.preference_key().into();
+                app.persist(cx);
+                cx.notify();
+            }
+        })
+        .detach();
         for (input, action) in [
             (
                 &keyword,
@@ -523,6 +638,7 @@ impl DiscoverView {
             page_number,
             directory,
             rate,
+            rate_unit,
             category: SearchCategory::Video,
             sort: SearchSort::Relevance,
             channel: None,
@@ -776,15 +892,19 @@ impl App {
                         if let Some(previous) = d.config.take() {
                             d.config_drafts.insert(previous.intent.clone(), previous);
                         }
-                        d.config = Some(d.config_drafts.remove(&intent).unwrap_or_else(|| {
-                            Config::new(
-                                intent,
-                                self.output.display().to_string(),
-                                sanitize_download_rate(self.prefs.default_download_rate_mib)
-                                    .to_string(),
-                            )
+                        let draft = d.config_drafts.remove(&intent);
+                        self.discover.config = Some(draft.unwrap_or_else(|| {
+                            let directory = common_category(items.iter().map(|item| item.category))
+                                .and_then(|category| self.category_output(category))
+                                .unwrap_or(&self.output);
+                            let (rate, unit) = default_dialog_rate(
+                                sanitize_download_rate(self.prefs.default_download_rate_mib),
+                                &self.prefs.rate_unit,
+                            );
+                            Config::new(intent, directory.display().to_string(), rate, unit)
                         }));
                     }
+                    let d = &mut self.discover;
                     if let Some(config) = &d.config {
                         d.directory.update(cx, |input, cx| {
                             input.set_value(config.directory.clone(), window, cx)
@@ -792,11 +912,14 @@ impl App {
                         d.rate.update(cx, |input, cx| {
                             input.set_value(config.rate.clone(), window, cx)
                         });
+                        d.rate_unit.update(cx, |select, cx| {
+                            select.set_selected_value(&config.rate_unit, window, cx);
+                        });
                     }
                     d.config_scroll.set_offset(point(px(0.), px(0.)));
                     d.configuring = true;
                 }
-                if let Some(config) = d.config.as_mut() {
+                if let Some(config) = self.discover.config.as_mut() {
                     let verification_required = !refresh
                         && items
                             .iter()
@@ -833,8 +956,8 @@ impl App {
                         })
                         .map(|receipt| receipt.id),
                 );
-                if let Some(directory) = default.filter(|_| count > 0) {
-                    self.set_default_output(directory, window, cx);
+                if let Some((category, directory)) = default.filter(|_| count > 0) {
+                    self.set_category_output(category, directory, cx);
                 }
                 let d = &mut self.discover;
                 if let Some(config) = &mut d.config {
@@ -1030,7 +1153,12 @@ impl App {
         d.message = None;
         d.retry = None;
         d.cancelled = false;
-        let default = config.save_default.then(|| output_dir.clone());
+        let default = if config.save_default {
+            common_category(config.rows.iter().map(|row| row.prepared.category))
+                .map(|category| (category, output_dir.clone()))
+        } else {
+            None
+        };
         self.request(
             Operation::Enqueue {
                 selections,
@@ -1089,7 +1217,7 @@ impl App {
     ) -> AnyElement {
         let p = self.palette();
         if self.discover.configuring {
-            self.render_config(p, cx).into_any_element()
+            self.render_config(window, p, cx).into_any_element()
         } else if self.discover.detail.is_some() {
             self.render_detail(p, cx).into_any_element()
         } else {
@@ -1853,7 +1981,7 @@ impl App {
             )))
     }
 
-    fn render_config(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn render_config(&self, window: &Window, p: Palette, cx: &mut Context<Self>) -> Div {
         let d = &self.discover;
         let Some(config) = &d.config else {
             return div();
@@ -1861,8 +1989,9 @@ impl App {
         let enabled = self.discover_available();
         let auth = self.auth.as_ref();
         let account_issue = config.account_issue(auth);
-        let path_ok = PathBuf::from(d.directory.read(cx).value().as_ref()).is_absolute();
-        let rate_ok = rate_value(d.rate.read(cx).value().as_ref()).is_some();
+        let directory = d.directory.read(cx).value();
+        let path_ok = std::path::Path::new(directory.as_ref()).is_absolute();
+        let rate = rate_value(d.rate.read(cx).value().as_ref());
         let count = config.chosen_count();
         let mut accounts = row()
             .child(action(
@@ -1898,43 +2027,107 @@ impl App {
                     )
                 }));
         }
-        let directory = column()
+        let advanced = panel(p)
             .flex_shrink_0()
-            .gap_2()
-            .child("保存目录")
             .child(
-                row()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&d.directory).disabled(!enabled)),
-                    )
-                    .child(action(
-                        cx,
-                        p,
-                        "config-pick-dir",
-                        "选择目录",
-                        false,
-                        enabled && !self.native_picker_open,
-                        |app, window, cx| app.pick_config_directory(window, cx),
-                    )),
-            )
-            .when(!path_ok, |el| el.child(warning("请输入绝对路径。", p)))
-            .child(row().child(action(
-                cx,
-                p,
-                "config-default-dir",
-                marked("设为默认目录", config.save_default),
-                config.save_default,
-                enabled,
-                |app, _, cx| {
+                action(cx, p, "config-advanced", "", false, true, |app, _, cx| {
                     if let Some(config) = &mut app.discover.config {
-                        config.save_default = !config.save_default;
+                        config.advanced = !config.advanced;
+                        cx.notify();
                     }
-                    cx.notify();
-                },
-            )));
+                })
+                .w_full()
+                .gap_2()
+                .justify_between()
+                .child(div().flex_shrink_0().child("高级配置"))
+                .when(!config.advanced, |el| {
+                    let limit = match rate {
+                        Some(0.0) => "不限速".to_owned(),
+                        Some(value) => format!("{value} {}", config.rate_unit.label()),
+                        None => "限速无效".to_owned(),
+                    };
+                    let path = if path_ok {
+                        directory.as_ref()
+                    } else {
+                        "未设置有效路径"
+                    };
+                    el.child(
+                        muted(format!("{limit} · 目录 {path}"), p)
+                            .min_w_0()
+                            .flex_1()
+                            .text_right()
+                            .text_ellipsis(),
+                    )
+                })
+                .child(muted(if config.advanced { "˅" } else { "›" }, p).flex_shrink_0()),
+            )
+            .when(config.advanced, |el| {
+                el.child(
+                    row()
+                        .child("限速")
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .w(px(104.))
+                                        .child(Input::new(&d.rate).disabled(!enabled)),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(96.))
+                                        .child(Select::new(&d.rate_unit).disabled(!enabled)),
+                                ),
+                        )
+                        .child(muted("0 = 不限", p)),
+                )
+                .when(rate.is_none(), |el| {
+                    el.child(warning(
+                        format!("请输入 0–{MAX_RATE_VALUE} 之间的数字。"),
+                        p,
+                    ))
+                })
+                .child(
+                    row()
+                        .child("保存到")
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&d.directory).disabled(!enabled)),
+                        )
+                        .child(action(
+                            cx,
+                            p,
+                            "config-pick-dir",
+                            "选择目录",
+                            false,
+                            enabled && !self.native_picker_open,
+                            |app, window, cx| app.pick_config_directory(window, cx),
+                        )),
+                )
+                .when(!path_ok, |el| el.child(warning("请输入绝对路径。", p)))
+                .child(
+                    Switch::new("config-default-dir")
+                        .label("设为此分类默认路径")
+                        .checked(config.save_default)
+                        .disabled(
+                            !enabled
+                                || common_category(
+                                    config.rows.iter().map(|row| row.prepared.category),
+                                )
+                                .is_none(),
+                        )
+                        .on_click(cx.listener(|app, checked, _, cx| {
+                            if let Some(config) = &mut app.discover.config {
+                                config.save_default = *checked;
+                                cx.notify();
+                            }
+                        })),
+                )
+            });
         let options = panel(p)
             .child(
                 row()
@@ -1972,22 +2165,6 @@ impl App {
                         },
                     )),
             )
-            .child(
-                row()
-                    .child("本次限速")
-                    .child(
-                        div()
-                            .w(px(110.))
-                            .child(Input::new(&d.rate).disabled(!enabled)),
-                    )
-                    .child(muted("MiB/s · 0 不限速", p)),
-            )
-            .when(!rate_ok, |el| {
-                el.child(warning(
-                    format!("请输入 0–{MAX_DOWNLOAD_RATE_MIB} 之间的数字。"),
-                    p,
-                ))
-            })
             .child("下载账号")
             .child(accounts)
             .child(
@@ -2075,32 +2252,30 @@ impl App {
             );
         }
         let can_submit =
-            enabled && count > 0 && valid && account_issue.is_none() && path_ok && rate_ok;
+            enabled && count > 0 && valid && account_issue.is_none() && path_ok && rate.is_some();
         column()
             .flex_1()
             .min_h_0()
+            .w_full()
+            .max_w(px(520.))
+            .mx_auto()
+            .font(gpui::Font {
+                features: TABULAR_NUMERALS.clone(),
+                ..window.text_style().font()
+            })
             .gap_3()
             .child(
                 column()
                     .gap_2()
                     .flex_shrink_0()
-                    .child(row().child(action(
-                        cx,
-                        p,
-                        "config-back",
-                        "返回",
-                        false,
-                        enabled,
-                        |app, _, cx| app.back_from_config(cx),
-                    )))
-                    .child(heading("下载配置", p))
+                    .child(heading("新建下载", p))
                     .when_some(config.message.clone(), |el, message| {
                         el.child(muted(message, p))
                     }),
             )
-            .child(directory)
             .child(self.discover_status(p, cx))
             .child(scroll("config-scroll", &d.config_scroll, content, p))
+            .child(advanced)
             .child(
                 row()
                     .justify_end()
@@ -2119,12 +2294,17 @@ impl App {
                     .child(action(
                         cx,
                         p,
+                        "config-back",
+                        "取消",
+                        false,
+                        enabled,
+                        |app, _, cx| app.back_from_config(cx),
+                    ))
+                    .child(action(
+                        cx,
+                        p,
                         "config-submit",
-                        if count == 0 {
-                            "开始下载".to_owned()
-                        } else {
-                            format!("开始下载 · {count} 项")
-                        },
+                        "加入队列",
                         true,
                         can_submit,
                         |app, _, cx| app.submit_config(cx),
@@ -2150,32 +2330,18 @@ impl App {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(item.prepared.item.title.clone()),
             )
+            .child(muted(
+                format!(
+                    "{} · 共 {} 集",
+                    category_label(item.prepared.category),
+                    item.prepared.item.parts.len()
+                ),
+                p,
+            ))
             .child(
                 row()
-                    .child("源画质")
-                    .children(qualities.into_iter().enumerate().map(|(choice, id)| {
-                        action(
-                            cx,
-                            p,
-                            ("config-quality", choice),
-                            config.label(id),
-                            item.quality == Some(id),
-                            enabled,
-                            move |app, _, cx| {
-                                if let Some(config) = &mut app.discover.config {
-                                    config.rows[index].quality = Some(id);
-                                }
-                                cx.notify();
-                            },
-                        )
-                    })),
-            )
-            .child(
-                row()
-                    .child(muted(
-                        format!("已选 {count} / {}", item.prepared.item.parts.len()),
-                        p,
-                    ))
+                    .justify_end()
+                    .child(div().flex_1().child("选集"))
                     .child(action(
                         cx,
                         p,
@@ -2202,27 +2368,40 @@ impl App {
                     .child(action(
                         cx,
                         p,
-                        "config-none",
-                        "清空",
+                        "config-invert",
+                        "反选",
                         false,
-                        enabled && count > 0,
+                        enabled,
                         move |app, _, cx| {
                             if let Some(config) = &mut app.discover.config {
-                                config.rows[index].selected.clear();
+                                let item = &mut config.rows[index];
+                                item.selected = item
+                                    .prepared
+                                    .item
+                                    .parts
+                                    .iter()
+                                    .filter(|part| {
+                                        !config.admitted.contains(&part.reference)
+                                            && !item.selected.contains(&part.reference)
+                                    })
+                                    .map(|part| part.reference.clone())
+                                    .collect();
+                                item.set_initial_quality();
                             }
                             cx.notify();
                         },
                     )),
             )
             .child(
-                column()
-                    .gap_2()
+                row()
+                    // Seven 62px cells plus six 6px gaps; wrap sooner on narrow windows.
+                    .max_w(px(470.))
+                    .gap(px(6.))
                     .children(item.prepared.item.parts.iter().enumerate().map(
                         |(part_index, part)| {
                             let selected = item.selected.contains(&part.reference);
                             let part_ref = part.reference.clone();
                             let admitted = config.admitted.contains(&part.reference);
-                            let part_label = part_caption(part);
                             let status = if admitted {
                                 Some("已在下载队列".to_owned())
                             } else {
@@ -2273,26 +2452,74 @@ impl App {
                                     }
                                 }
                             };
-                            row()
-                                .child(action(
+                            let caption = part_caption(part);
+                            let tooltip = SharedString::from(match status {
+                                Some(status) => format!("{caption} · {status}"),
+                                None => caption,
+                            });
+                            action(
+                                cx,
+                                p,
+                                ("config-part", part_index),
+                                format!("{:02}", part.ordinal),
+                                selected || admitted,
+                                enabled && !admitted,
+                                move |app, _, cx| {
+                                    if let Some(config) = &mut app.discover.config {
+                                        let item = &mut config.rows[index];
+                                        toggle(&mut item.selected, &part_ref);
+                                        item.set_initial_quality();
+                                    }
+                                    cx.notify();
+                                },
+                            )
+                            .flex_shrink_0()
+                            .w(px(62.))
+                            .h(px(28.))
+                            .min_h(px(28.))
+                            .px_0()
+                            .when((!enabled && selected) || admitted, |cell| {
+                                cell.bg(p.accent)
+                                    .text_color(p.on_accent)
+                                    .border_color(p.accent)
+                            })
+                            .when(admitted, |cell| cell.opacity(0.65))
+                            .tooltip(move |window, cx| {
+                                Tooltip::new(tooltip.clone()).build(window, cx)
+                            })
+                        },
+                    )),
+            )
+            .child(
+                row()
+                    .justify_between()
+                    .child(muted(
+                        format!(
+                            "已选 {count} 集 · 整季 {} 集",
+                            item.prepared.item.parts.len()
+                        ),
+                        p,
+                    ))
+                    .child(
+                        row()
+                            .child("源画质")
+                            .children(qualities.into_iter().enumerate().map(|(choice, id)| {
+                                action(
                                     cx,
                                     p,
-                                    ("config-part", part_index),
-                                    marked(&part_label, selected || admitted),
-                                    selected,
-                                    enabled && !admitted,
+                                    ("config-quality", choice),
+                                    config.label(id),
+                                    item.quality == Some(id),
+                                    enabled,
                                     move |app, _, cx| {
                                         if let Some(config) = &mut app.discover.config {
-                                            let item = &mut config.rows[index];
-                                            toggle(&mut item.selected, &part_ref);
-                                            item.set_initial_quality();
+                                            config.rows[index].quality = Some(id);
                                         }
                                         cx.notify();
                                     },
-                                ))
-                                .when_some(status, |el, status| el.child(muted(status, p)))
-                        },
-                    )),
+                                )
+                            })),
+                    ),
             );
         if count > 0 {
             body = match item.quality {
@@ -2607,17 +2834,67 @@ fn toggle(selected: &mut HashSet<PartRef>, part: &PartRef) {
 }
 
 fn rate_value(value: &str) -> Option<f64> {
+    // The accepted numeric range is the same in each selected unit, before conversion.
     value
         .trim()
         .parse()
         .ok()
-        .filter(|rate| (0.0..=MAX_DOWNLOAD_RATE_MIB).contains(rate))
+        .filter(|rate| (0.0..=MAX_RATE_VALUE).contains(rate))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bili_core::{Aid, Cid, RepresentationKey};
+
+    #[test]
+    fn rate_units_convert_to_optional_bytes_per_second() {
+        use RateUnit::*;
+        for (value, unit, expected) in [
+            (1.0, KiBPerSec, Some(1_024)),
+            (1.0, MiBPerSec, Some(1_048_576)),
+            (1.0, GiBPerSec, Some(1_073_741_824)),
+            (1.0, Kbps, Some(125_000)),
+            (1.0, Mbps, Some(125_000_000)),
+            (0.5, KiBPerSec, Some(512)),
+            (0.000_001, KiBPerSec, Some(1)),
+            (f64::MAX, Mbps, Some(u64::MAX)),
+            (0.0, MiBPerSec, None),
+            (-1.0, MiBPerSec, None),
+            (f64::NAN, MiBPerSec, None),
+            (f64::INFINITY, MiBPerSec, None),
+        ] {
+            assert_eq!(
+                rate_bytes_per_sec(value, unit),
+                expected,
+                "{value} {unit:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dialog_rate_preserves_the_saved_mib_limit() {
+        assert_eq!(
+            default_dialog_rate(1.5, "KiBPerSec"),
+            (1_536.0, RateUnit::KiBPerSec)
+        );
+        assert_eq!(
+            default_dialog_rate(100.0, "KiBPerSec"),
+            (100.0, RateUnit::MiBPerSec)
+        );
+        assert_eq!(
+            default_dialog_rate(1.5, "unknown"),
+            (1.5, RateUnit::MiBPerSec)
+        );
+    }
+
+    #[test]
+    fn a_shared_directory_only_has_a_category_for_uniform_batches() {
+        use SearchCategory::{All, Bangumi, Video};
+        assert_eq!(common_category([Bangumi, Bangumi]), Some(Bangumi));
+        assert_eq!(common_category([Bangumi, Video]), None);
+        assert_eq!(common_category([All]), None);
+    }
 
     #[test]
     fn a_strict_quality_must_work_for_every_selected_part() {
@@ -2693,7 +2970,8 @@ mod tests {
         let mut config = Config::new(
             Config::intent(std::slice::from_ref(&prepared)),
             String::new(),
-            "0".to_owned(),
+            0.0,
+            RateUnit::MiBPerSec,
         );
         config.accept(vec![prepared], None, HashSet::new());
         assert_eq!(config.rows[0].quality, Some(64));

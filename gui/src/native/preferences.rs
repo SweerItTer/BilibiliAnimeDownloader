@@ -12,7 +12,7 @@ use crate::{
 };
 use bili_core::{
     auth::{ProfileValidity, QrStatus},
-    AuthSnapshot,
+    AuthSnapshot, SearchCategory,
 };
 use gpui::{
     div, img, prelude::*, px, relative, AnyElement, Context, Div, ElementId, Entity, ObjectFit,
@@ -21,7 +21,7 @@ use gpui::{
 use gpui_component::input::{Input, InputState};
 use image::{imageops, RgbaImage};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -1504,6 +1504,35 @@ impl App {
         self.output = path.clone();
         self.prefs.output = Some(path);
         self.persist(cx);
+    }
+
+    /// Persist `path` as the default for one content category, keyed by the
+    /// `SearchCategory` serde name. Falls back to nothing when `category` is
+    /// `All`: "all" is not a category the user can set a default for.
+    pub(super) fn set_category_output(
+        &mut self,
+        category: SearchCategory,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if category == SearchCategory::All {
+            return;
+        }
+        let key = serde_json::to_value(category)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned));
+        if let Some(key) = key {
+            self.prefs.category_output.insert(key, path);
+            self.persist(cx);
+        }
+    }
+
+    /// The stored default for `category`, if the user set one.
+    pub(super) fn category_output(&self, category: SearchCategory) -> Option<&Path> {
+        let key = serde_json::to_value(category)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))?;
+        self.prefs.category_output.get(&key).map(PathBuf::as_path)
     }
 
     pub(super) fn preferences_outcome(

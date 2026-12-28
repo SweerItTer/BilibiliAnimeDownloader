@@ -106,6 +106,11 @@ pub struct GuiPrefs {
     pub list_collapsed: bool,
     /// Per-group expanded state, keyed by the group's source reference.
     pub expanded: BTreeMap<String, bool>,
+    /// Default output per content category (the `SearchCategory` serde name),
+    /// set from the new-download dialog's "set as category default" switch.
+    pub category_output: BTreeMap<String, PathBuf>,
+    /// Last rate unit chosen in the new-download dialog, so it is remembered.
+    pub rate_unit: String,
     /// Opt-in marker only: the credential itself lives in the OS keyring.
     pub remember_login: bool,
     pub output: Option<PathBuf>,
@@ -141,6 +146,8 @@ impl Default for GuiPrefs {
             check_clipboard: false,
             list_collapsed: true,
             expanded: BTreeMap::new(),
+            category_output: BTreeMap::new(),
+            rate_unit: "MiBPerSec".into(),
             confirm_close: true,
             remember_login: false,
             output: None,
@@ -442,6 +449,25 @@ mod tests {
         assert!(restored.check_clipboard);
         assert!(!restored.list_collapsed);
         assert_eq!(restored.expanded.get("Bangumi(1)"), Some(&true));
+    }
+
+    #[test]
+    fn category_output_defaults_empty_and_round_trips() {
+        let older: GuiPrefs = serde_json::from_str("{}").unwrap();
+        assert!(older.category_output.is_empty());
+        assert_eq!(older.rate_unit, "MiBPerSec");
+        let prefs = GuiPrefs {
+            category_output: BTreeMap::from([("Bangumi".into(), PathBuf::from("/d/bangumi"))]),
+            rate_unit: "Mbps".into(),
+            ..Default::default()
+        };
+        let restored: GuiPrefs =
+            serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+        assert_eq!(
+            restored.category_output.get("Bangumi"),
+            Some(&PathBuf::from("/d/bangumi"))
+        );
+        assert_eq!(restored.rate_unit, "Mbps");
     }
 
     #[test]
