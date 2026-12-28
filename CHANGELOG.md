@@ -2,14 +2,19 @@
 
 ## Unreleased
 
+## [2.0.0-alpha.9] - 2026-12-28
+
 ### ✨ Features
 
-- Set a default download thread count in Settings and override it for individual downloads in Advanced. Downloads accept 1–128 threads and use parallel connections when the source supports safe byte ranges.
+- Open directly to the download queue in a smaller 960×680 window with a tighter navigation rail.
+- Paste a Bilibili link into the GUI, or opt in to reading the clipboard for a link when the window gains focus.
+- Select episodes in a grid, enter the download speed limit as a value and unit, and save the output folder as the default for that content category.
+- Expand or collapse download groups, set whether groups start collapsed, and select a whole group for bulk queue actions such as start, pause, cancel, or delete.
+- Set a default of 1–128 download threads in Settings and override it for individual downloads in Advanced. Downloads transfer byte ranges in parallel when the source supports safe range requests.
 
 ### 🐞 Fixes
 
-- Fix the Windows minimize, maximize, and close controls doing nothing: the caption buttons were focusable, which made GPUI swallow the non-client press before the platform could act on them, and they had no fallback for clicks that Windows reports as client area.
-- Open the GUI to a smaller 960×680 window with a tighter navigation rail, and show the queue summary (in progress, failed, completed) with a way into the download list on the Discover page before any search, so the landing view carries real state instead of empty space.
+- Make the Windows title bar controls more compact and fix minimize, maximize, and close clicks.
 
 ### 👷 CI/CD
 

@@ -8,9 +8,9 @@ For everyday use, start with the [usage guide](USAGE.md). See the [full CLI refe
 
 ## Download and install
 
-Check [Releases](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases) for downloads. The `v2.0.0-alpha.8` prerelease is planned to ship two application packages: a Windows x64 native GUI ZIP and a Linux x64 CLI archive.
+The `v2.0.0-alpha.9` prerelease ships a Windows x64 native GUI ZIP and a Linux x64 CLI archive through [Releases](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases).
 
-When your package is available, check it against the release's `SHA256SUMS`. Extract the entire archive to a writable directory and keep its directory layout intact.
+Check your download against the release's `SHA256SUMS`. Extract the entire archive to a writable directory and keep its directory layout intact.
 
 - **Windows x64 GUI:** Open `bili.exe` from the extracted ZIP. Keep `CURRENT` and `versions/` alongside it.
 - **Linux x64 CLI:** Run `./bin/bili --help` from the extracted package directory.
