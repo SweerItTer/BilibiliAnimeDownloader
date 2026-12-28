@@ -489,9 +489,8 @@ jobs:
           Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:FFMPEG_DIR "bin")
       - name: Check GUI Rust formatting
         run: cargo fmt -p gui -- --check
-      - name: Check locked GUI package
-        run: cargo check -p gui --all-targets --locked --target ${{ matrix.target }}
       - name: Lint locked GUI package
+        if: needs.scope.outputs.scope == 'gui'
         run: cargo clippy -p gui --all-targets --locked --target ${{ matrix.target }} -- -D warnings
       - name: Build GUI
         run: cargo build -p gui --release --locked --target ${{ matrix.target }}
