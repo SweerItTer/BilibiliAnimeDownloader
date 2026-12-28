@@ -88,15 +88,15 @@ These bound what the GUI may promise. Nothing below requires a core change.
   selector, default = highest *actual* obtainable choice; advertising a
   quality does not make it selectable — spec §27).
 - R4.3 高级配置 is collapsed by default. Collapsed header shows the
-  effective summary (`不限速 · 格式自动` style, right-aligned, ending before
+  effective rate limit (right-aligned, ending before
   the chevron). Expanding reveals: 限速 `[value][unit ▾]` with `0 = 不限`;
   保存到 path row; "设为此分类默认路径" switch (off).
 - R4.4 Rate unit list (user decision): `KiB/s · MiB/s · GiB/s · kbps · Mbps`.
   Byte units are 1024-based; bit units are 1000-based and divided by 8 when
   converted to `bytes/s`. Conversion is one pure function with a table test
   covering every unit and the 0 case.
-- R4.5 **Thread count is not in the dialog** (see core facts). It stays a
-  settings-page value ("同时下载任务数"), applied at next launch.
+- R4.5 Per-batch thread count was requested but is not implemented. The
+  existing core setting is service-wide and the GUI does not expose it.
 - R4.6 **No format control.**
 - R4.7 "Set as category default path": when on, the chosen folder becomes
   the default for that category in prefs and the dialog closes with the

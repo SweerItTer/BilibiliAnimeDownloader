@@ -94,17 +94,27 @@ collapsed/expanded advanced, toolbar enable/disable, status bar, caption buttons
 
 Implemented and committed on `feat/gui-idm` (`43d473e`..`a9e696c`), docs in `6d8e7f2`. Nothing pushed.
 
-Verified after the last edit: `cargo fmt --check` clean; `cargo clippy -p gui -p bili_core
--p core-cli --all-targets -D warnings` clean; `cargo test -p gui` → `native::` 12/0,
-`prefs::` 10/0, `backend::` 9/0; Windows MSVC `cargo build -p gui --release --locked` exit 0.
+After the final code edit, `cargo fmt --all -- --check`, focused Clippy
+with `-D warnings`, 31 GUI tests (`native::`, `prefs::`, `backend::`), and
+the Linux GUI build passed. The earlier Windows MSVC release build predates
+the visual fixes for the summary, status bar, switches and Account entry.
 
-**S5 / AC12 (headless visual acceptance) is NOT done — blocked on a user decision.**
-Per spec §29 the approved path is private Xvfb + nested Sway. On this host:
-`sway` is not installed, apt candidate is 1.7 (spec wants recent), `sudo` needs a password.
-Direct GPUI on Xvfb with lavapipe renders nothing (renderer initialises on llvmpipe, window is
-`IsViewable`, capture is 0.00 % non-black), matching the spec warning. GPUI's own
-`platform/linux/headless` client is an event loop without a renderer and cannot satisfy AC12.
-Real-input driving on the user's desktop is forbidden by user directive.
+Linux visual acceptance used the production GUI with offline replay on a private
+Xvfb display and nested Sway 1.7. At 720×480, the episode grid scrolled while
+the expanded destination and admission action stayed fixed; long paths were
+ellipsized in the status bar. Observed explicit-episode preselection, the
+highest available quality, all/invert, the five rate units, and receipt-gated
+category-only directory persistence. Also observed grouped queue expansion
+and persisted its choice, checked both jobs, and canceled the two-job delete
+confirmation. No transfer was expected to succeed against the closed proxy.
 
-Follow-ups not in this change: account button still on the rail (R1.3); per-batch thread
-count is impossible in core (`max_jobs` fixed at `CoreService::new`) and stays a settings value.
+The interface switches persisted their values. Window activation ignored
+clipboard contents while disabled, ignored repeated or invalid contents
+while enabled, and opened the configuration for a fresh episode link. The
+Account entry is now in Settings; native sign-in was not exercised.
+
+The Linux render and interaction checks do not qualify Windows caption
+buttons (AC12). The offline launcher also refuses to reuse an existing root;
+the expand-state write was observed, not a reopened offline queue. Per-batch
+thread count is not implemented; the current concurrency is fixed when
+the core service is created, and there is no GUI setter.
