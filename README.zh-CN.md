@@ -8,9 +8,9 @@ BiliDL 用于搜索和下载 Bilibili 视频。原生桌面应用使用 GPUI；R
 
 ## 下载与安装
 
-下载请前往 [Releases](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases)。`v2.0.0-alpha.8` 预发布版计划提供两个应用包：Windows x64 原生 GUI ZIP 和 Linux x64 CLI 压缩包。
+`v2.0.0-alpha.9` 预发布版在 [Releases](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases) 提供 Windows x64 原生图形界面的 ZIP 包和 Linux x64 命令行工具的压缩包。
 
-对应安装包发布后，下载并对照该版本的 `SHA256SUMS` 核验。将压缩包完整解压到可写目录，保留原有目录结构。
+下载后请对照该版本的 `SHA256SUMS` 核验。将压缩包完整解压到可写目录，保留原有目录结构。
 
 - **Windows x64 GUI：** 解压 ZIP 后打开 `bili.exe`，保留同目录下的 `CURRENT` 和 `versions/`。
 - **Linux x64 CLI：** 在解压后的软件包目录中运行 `./bin/bili --help`。

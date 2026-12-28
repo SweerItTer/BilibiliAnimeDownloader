@@ -1,5 +1,6 @@
-//! Crash-safe, single-resource HTTP streaming transport.
+//! Crash-safe HTTP transport for a single resource.
 
+use std::sync::Mutex;
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -16,6 +17,8 @@ use crate::{
     domain::{CoreError, ErrorCode, ResourceCheckpoint, Result, RetryPolicy},
 };
 
+mod parallel;
+
 /// Borrowed cancellation and rate controls for a single resource transfer.
 pub(crate) struct TransferOptions<'a> {
     pub cancel: &'a CancellationToken,
@@ -23,27 +26,28 @@ pub(crate) struct TransferOptions<'a> {
     pub budget: Option<&'a RateBudget>,
 }
 
+/// Per-resource range parallelism within the service's shared connection limit.
+#[derive(Clone, Copy)]
+pub(crate) struct TransferConcurrency<'a> {
+    pub connections: &'a tokio::sync::Semaphore,
+    pub threads: u16,
+}
+
 /// Shared across all current and resumed jobs bearing one immutable batch ID.
 pub(crate) struct RateBudget {
     rate: u64,
-    next: tokio::sync::Mutex<tokio::time::Instant>,
+    next: Mutex<tokio::time::Instant>,
 }
 impl RateBudget {
     pub(crate) fn new(rate: u64) -> Self {
         Self {
             rate: rate.max(1),
-            next: tokio::sync::Mutex::new(tokio::time::Instant::now()),
+            next: Mutex::new(tokio::time::Instant::now()),
         }
     }
     async fn ready(&self, cancel: &CancellationToken) -> Result<()> {
         loop {
-            let target = {
-                let next = tokio::select! {
-                    _ = cancel.cancelled() => return Err(cancelled()),
-                    next = self.next.lock() => next,
-                };
-                *next
-            };
+            let target = *self.next.lock().unwrap();
             if target <= tokio::time::Instant::now() {
                 return Ok(());
             }
@@ -54,16 +58,20 @@ impl RateBudget {
             // Other in-flight resources can extend the batch debt while waiting.
         }
     }
-    async fn wait(&self, bytes: u64, cancel: &CancellationToken) -> Result<()> {
+    fn charge(&self, bytes: u64) -> tokio::time::Instant {
         // These bytes have already arrived. Charge them even when cancellation
         // was requested by the progress callback, and retain the debt on pause.
-        let mut next = self.next.lock().await;
+        let mut next = self.next.lock().unwrap();
         let duration = Duration::from_secs(bytes / self.rate).saturating_add(Duration::from_nanos(
             (u128::from(bytes % self.rate) * 1_000_000_000 / u128::from(self.rate)) as u64,
         ));
         let target = (*next).max(tokio::time::Instant::now()) + duration;
         *next = target;
-        drop(next);
+        target
+    }
+
+    async fn wait(&self, bytes: u64, cancel: &CancellationToken) -> Result<()> {
+        let target = self.charge(bytes);
         tokio::select! {
             _=cancel.cancelled()=>Err(cancelled()),
             _=tokio::time::sleep_until(target)=>Ok(())
@@ -81,6 +89,7 @@ const BUFFER_SIZE: usize = 128 * 1024;
 /// Holding the checkpoint borrow prevents it being changed before transfer.
 pub(crate) struct PreparedResource<'a> {
     path: &'a Path,
+    sidecar: PathBuf,
     checkpoint: &'a mut ResourceCheckpoint,
 }
 
@@ -122,7 +131,11 @@ pub(crate) async fn prepare_resource<'a>(
         reset_resource(path, checkpoint).await?;
         persist(&sidecar, checkpoint).await?;
     }
-    Ok(PreparedResource { path, checkpoint })
+    Ok(PreparedResource {
+        path,
+        sidecar,
+        checkpoint,
+    })
 }
 
 impl PreparedResource<'_> {
@@ -138,6 +151,7 @@ impl PreparedResource<'_> {
         locator: &ResolvedLocator,
         options: TransferOptions<'_>,
         policy: &RetryPolicy,
+        concurrency: Option<TransferConcurrency<'_>>,
         progress: impl Fn((u64, Option<u64>)) + Send + Sync,
     ) -> Result<()> {
         let cancel = options.cancel;
@@ -153,27 +167,45 @@ impl PreparedResource<'_> {
         if self.checkpoint.complete {
             return Ok(());
         }
-        let sidecar = checkpoint_path(self.path);
         let attempts = policy.attempts.max(1);
+        let connections = concurrency.map(|limit| limit.connections);
+        let mut parallel = concurrency
+            .filter(|limit| limit.threads > 1)
+            .map(|limit| parallel::Transfer::new(client, locator, &options, limit));
         for attempt in 0..attempts {
             if cancel.is_cancelled() {
-                checkpoint_resource(self.path, &sidecar, self.checkpoint).await?;
+                checkpoint_resource(self.path, &self.sidecar, self.checkpoint).await?;
                 return Err(cancelled());
             }
-            match stream_once(
-                client,
-                locator,
-                self.path,
-                &sidecar,
-                self.checkpoint,
-                &options,
-                &progress,
-            )
-            .await
-            {
+            let result = async {
+                let mut initial = None;
+                if let Some(candidate) = &mut parallel {
+                    match candidate.probe(self.checkpoint).await? {
+                        parallel::Probe::Ready => {
+                            return candidate
+                                .stream(self.path, &self.sidecar, self.checkpoint, &progress)
+                                .await;
+                        }
+                        parallel::Probe::Serial(response) => initial = response,
+                    }
+                    parallel = None;
+                }
+                stream_once(
+                    client,
+                    locator,
+                    self,
+                    &options,
+                    connections,
+                    initial,
+                    &progress,
+                )
+                .await
+            }
+            .await;
+            match result {
                 Ok(()) => return Ok(()),
                 Err(failure) if failure.retryable && attempt + 1 < attempts => {
-                    checkpoint_resource(self.path, &sidecar, self.checkpoint).await?;
+                    checkpoint_resource(self.path, &self.sidecar, self.checkpoint).await?;
                     let delay = retry_delay(policy, attempt, failure.retry_after);
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(cancelled()),
@@ -181,7 +213,7 @@ impl PreparedResource<'_> {
                     }
                 }
                 Err(failure) => {
-                    checkpoint_resource(self.path, &sidecar, self.checkpoint).await?;
+                    checkpoint_resource(self.path, &self.sidecar, self.checkpoint).await?;
                     if failure.retryable {
                         return Err(CoreError::new(
                             ErrorCode::RetryExhausted,
@@ -238,7 +270,7 @@ async fn transfer(
 ) -> Result<()> {
     prepare_resource(locator, path, checkpoint, options.cancel)
         .await?
-        .transfer(client, locator, options, policy, progress)
+        .transfer(client, locator, options, policy, None, progress)
         .await
 }
 
@@ -365,23 +397,24 @@ async fn reconcile(
 async fn stream_once(
     client: &reqwest::Client,
     locator: &ResolvedLocator,
-    path: &Path,
-    sidecar: &Path,
-    checkpoint: &mut ResourceCheckpoint,
+    resource: &mut PreparedResource<'_>,
     options: &TransferOptions<'_>,
+    connections: Option<&tokio::sync::Semaphore>,
+    mut initial: Option<OpenResponse<'_>>,
     progress: &(impl Fn((u64, Option<u64>)) + Send + Sync),
 ) -> std::result::Result<(), TransferFailure> {
+    let path = resource.path;
+    let sidecar = resource.sidecar.as_path();
+    let checkpoint = &mut *resource.checkpoint;
     let cancel = options.cancel;
     let rate_limit = options.rate_limit;
-    let mut url = locator.url.clone();
-    let mut redirects = 0;
     let mut restarted = false;
     loop {
         if cancel.is_cancelled() {
             return Err(TransferFailure::fatal(cancelled()));
         }
         let offset = checkpoint.durable_bytes;
-        let (range_start, if_range) = if offset > 0 {
+        let (range, if_range) = if offset > 0 {
             let Some(etag) = checkpoint.strong_etag.as_deref() else {
                 reset_resource(path, checkpoint)
                     .await
@@ -392,81 +425,25 @@ async fn stream_once(
                 progress((0, locator.expected_size));
                 continue;
             };
-            (Some(offset), Some(etag))
+            (Some(format!("bytes={offset}-")), Some(etag))
         } else {
             (None, None)
         };
-        let mut request = media_request(client.get(url.clone()), locator);
-        if let Some(start) = range_start {
-            request = request.header(header::RANGE, format!("bytes={start}-"));
-        }
-        if let Some(etag) = if_range {
-            request = request.header(header::IF_RANGE, etag);
-        }
-        let response = tokio::select! {
-            _ = cancel.cancelled() => return Err(TransferFailure::fatal(cancelled())),
-            response = request.send() => response.map_err(|_| {
-                TransferFailure::retryable(CoreError::new(ErrorCode::Transport, "resource request failed"), None)
-            })?,
+        let (response, permit) = match initial.take() {
+            Some(response) => response,
+            None => {
+                resource_response(
+                    client,
+                    locator,
+                    range.as_deref(),
+                    if_range,
+                    connections,
+                    cancel,
+                )
+                .await?
+            }
         };
-        if response.url().origin() != url.origin() {
-            return Err(TransferFailure::fatal(CoreError::new(
-                ErrorCode::Transport,
-                "resource redirect origin rejected",
-            )));
-        }
-        let status = response.status();
-        if status.is_redirection() {
-            if redirects >= MAX_REDIRECTS {
-                return Err(TransferFailure::fatal(CoreError::new(
-                    ErrorCode::Transport,
-                    "resource redirect limit exceeded",
-                )));
-            }
-            let Some(location) = response
-                .headers()
-                .get(header::LOCATION)
-                .and_then(|v| v.to_str().ok())
-            else {
-                return Err(TransferFailure::fatal(CoreError::new(
-                    ErrorCode::Transport,
-                    "resource redirect is invalid",
-                )));
-            };
-            let target = url.join(location).map_err(|_| {
-                TransferFailure::fatal(CoreError::new(
-                    ErrorCode::Transport,
-                    "resource redirect is invalid",
-                ))
-            })?;
-            if !allowed_redirect(locator, &target) {
-                return Err(TransferFailure::fatal(CoreError::new(
-                    ErrorCode::Transport,
-                    "resource redirect origin rejected",
-                )));
-            }
-            url = target;
-            redirects += 1;
-            continue;
-        }
-        if status == StatusCode::FORBIDDEN || status == StatusCode::GONE {
-            let mut error =
-                CoreError::new(ErrorCode::Transport, "resource locator may have expired");
-            error.retryable = true;
-            return Err(TransferFailure::fatal(error));
-        }
-        if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
-            return Err(TransferFailure::retryable(
-                CoreError::new(ErrorCode::Transport, "transient resource response"),
-                parse_retry_after(response.headers()),
-            ));
-        }
-        if !identity_encoded(&response) {
-            return Err(TransferFailure::fatal(CoreError::new(
-                ErrorCode::Transport,
-                "encoded resource response rejected",
-            )));
-        }
+        let status = checked_response(&response)?;
         let etag = strong_etag(response.headers());
         if status == StatusCode::RANGE_NOT_SATISFIABLE {
             let total = unsatisfied_total(response.headers());
@@ -481,7 +458,7 @@ async fn stream_once(
                     .strong_etag
                     .as_deref()
                     .is_some_and(is_strong_etag)
-                && etag.as_deref() == checkpoint.strong_etag.as_deref()
+                && etag == checkpoint.strong_etag.as_deref()
                 && checkpoint.sha256.as_deref() == Some(digest.as_str())
             {
                 checkpoint.expected_total = Some(offset);
@@ -537,8 +514,7 @@ async fn stream_once(
                 )));
             }
             if offset > 0
-                && (checkpoint.strong_etag.is_none()
-                    || etag.as_deref() != checkpoint.strong_etag.as_deref())
+                && (checkpoint.strong_etag.is_none() || etag != checkpoint.strong_etag.as_deref())
             {
                 if restarted {
                     return Err(TransferFailure::fatal(CoreError::new(
@@ -554,8 +530,6 @@ async fn stream_once(
                     .map_err(TransferFailure::fatal)?;
                 progress((0, locator.expected_size));
                 restarted = true;
-                url = locator.url.clone();
-                redirects = 0;
                 continue;
             }
             if checkpoint
@@ -579,8 +553,6 @@ async fn stream_once(
                     .map_err(TransferFailure::fatal)?;
                 progress((0, locator.expected_size));
                 restarted = true;
-                url = locator.url.clone();
-                redirects = 0;
                 continue;
             }
             checkpoint.expected_total = Some(total);
@@ -591,24 +563,15 @@ async fn stream_once(
                 .await
                 .map_err(TransferFailure::fatal)?;
             checkpoint.expected_total = response.content_length().or(locator.expected_size);
-            checkpoint.strong_etag = etag.clone();
+            checkpoint.strong_etag = etag.map(str::to_owned);
             persist(sidecar, checkpoint)
                 .await
                 .map_err(TransferFailure::fatal)?;
         } else {
             checkpoint.expected_total = response.content_length().or(locator.expected_size);
         }
-        if let Some(remote_etag) = &etag {
-            if offset > 0
-                && resumed
-                && remote_etag != checkpoint.strong_etag.as_ref().unwrap_or(remote_etag)
-            {
-                return Err(TransferFailure::fatal(CoreError::new(
-                    ErrorCode::RepresentationChanged,
-                    "resource validator changed",
-                )));
-            }
-            checkpoint.strong_etag = Some(remote_etag.clone());
+        if let Some(remote_etag) = etag {
+            checkpoint.strong_etag = Some(remote_etag.to_owned());
         } else if !resumed {
             checkpoint.strong_etag = None;
         }
@@ -668,6 +631,8 @@ async fn stream_once(
         let failure = loop {
             if let Some(budget) = options.budget {
                 if let Err(error) = budget.ready(cancel).await {
+                    drop(stream);
+                    drop(permit);
                     flush_stream_progress(&file, sidecar, checkpoint, current, &hasher)
                         .await
                         .map_err(TransferFailure::fatal)?;
@@ -679,6 +644,8 @@ async fn stream_once(
             }
             let next = tokio::select! {
                 _ = cancel.cancelled() => {
+                    drop(stream);
+                    drop(permit);
                     flush_stream_progress(&file, sidecar, checkpoint, current, &hasher).await.map_err(TransferFailure::fatal)?;
                     if last_reported != current {
                         progress((current, total));
@@ -715,6 +682,8 @@ async fn stream_once(
             }
             if let Some(budget) = options.budget {
                 if let Err(error) = budget.wait(bytes.len() as u64, cancel).await {
+                    drop(stream);
+                    drop(permit);
                     flush_stream_progress(&file, sidecar, checkpoint, current, &hasher)
                         .await
                         .map_err(TransferFailure::fatal)?;
@@ -734,6 +703,8 @@ async fn stream_once(
                 if !wait.is_zero() {
                     tokio::select! {
                         _ = cancel.cancelled() => {
+                            drop(stream);
+                            drop(permit);
                             flush_stream_progress(&file, sidecar, checkpoint, current, &hasher).await.map_err(TransferFailure::fatal)?;
                             if last_reported != current {
                                 progress((current, total));
@@ -755,6 +726,8 @@ async fn stream_once(
                 last_checkpoint = Instant::now();
             }
         };
+        drop(stream);
+        drop(permit);
         if let Some((operation, interrupted)) = failure {
             // Drain the original Tokio file before checkpointing or rolling back
             // from a separate handle. Only a proven incomplete prefix can advance.
@@ -781,38 +754,157 @@ async fn stream_once(
         if last_reported != current {
             progress((current, total));
         }
-        file.sync_all()
-            .await
-            .map_err(|error| TransferFailure::fatal(CoreError::io(error)))?;
-        checkpoint.durable_bytes = current;
-        checkpoint.sha256 = Some(format!("{:x}", hasher.finalize()));
-        checkpoint.complete = false;
-        if checkpoint.expected_total.is_none() {
-            checkpoint.expected_total = Some(checkpoint.durable_bytes);
-        }
-        persist(sidecar, checkpoint)
-            .await
-            .map_err(TransferFailure::fatal)?;
-        let (length, verified) = digest_file(path, cancel)
-            .await
-            .map_err(TransferFailure::fatal)?;
-        if length != checkpoint.durable_bytes
-            || checkpoint.sha256.as_deref() != Some(verified.as_str())
-        {
-            return Err(TransferFailure::fatal(CoreError::new(
-                ErrorCode::Corruption,
-                "resource digest verification failed",
-            )));
-        }
-        checkpoint.complete = true;
-        persist(sidecar, checkpoint)
-            .await
-            .map_err(TransferFailure::fatal)?;
+        finish_stream(&file, path, sidecar, checkpoint, current, &hasher, cancel).await?;
         if total.is_none() {
             progress((current, checkpoint.expected_total));
         }
         return Ok(());
     }
+}
+
+type OpenResponse<'a> = (reqwest::Response, Option<tokio::sync::SemaphorePermit<'a>>);
+
+async fn send_resource<'a>(
+    client: &reqwest::Client,
+    locator: &ResolvedLocator,
+    url: &Url,
+    range: Option<&str>,
+    if_range: Option<&str>,
+    connections: Option<&'a tokio::sync::Semaphore>,
+    cancel: &CancellationToken,
+) -> std::result::Result<OpenResponse<'a>, TransferFailure> {
+    let permit = if let Some(connections) = connections {
+        Some(tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(TransferFailure::fatal(cancelled())),
+            permit = connections.acquire() => permit.map_err(|_| {
+                TransferFailure::fatal(CoreError::new(ErrorCode::Transport, "resource connection budget closed"))
+            })?,
+        })
+    } else {
+        None
+    };
+    let mut request = media_request(client.get(url.clone()), locator);
+    if let Some(range) = range {
+        request = request.header(header::RANGE, range);
+    }
+    if let Some(etag) = if_range {
+        request = request.header(header::IF_RANGE, etag);
+    }
+    let response = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return Err(TransferFailure::fatal(cancelled())),
+        response = request.send() => response.map_err(|_| {
+            TransferFailure::retryable(CoreError::new(ErrorCode::Transport, "resource request failed"), None)
+        })?,
+    };
+    if response.url().origin() != url.origin() {
+        return Err(TransferFailure::fatal(CoreError::new(
+            ErrorCode::Transport,
+            "resource redirect origin rejected",
+        )));
+    }
+    Ok((response, permit))
+}
+
+async fn resource_response<'a>(
+    client: &reqwest::Client,
+    locator: &ResolvedLocator,
+    range: Option<&str>,
+    if_range: Option<&str>,
+    connections: Option<&'a tokio::sync::Semaphore>,
+    cancel: &CancellationToken,
+) -> std::result::Result<OpenResponse<'a>, TransferFailure> {
+    let mut url = locator.url.clone();
+    for redirects in 0..=MAX_REDIRECTS {
+        let open =
+            send_resource(client, locator, &url, range, if_range, connections, cancel).await?;
+        if !open.0.status().is_redirection() {
+            return Ok(open);
+        }
+        if redirects == MAX_REDIRECTS {
+            break;
+        }
+        let target = open
+            .0
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|location| url.join(location).ok())
+            .ok_or_else(|| {
+                TransferFailure::fatal(CoreError::new(
+                    ErrorCode::Transport,
+                    "resource redirect is invalid",
+                ))
+            })?;
+        if !allowed_redirect(locator, &target) {
+            return Err(TransferFailure::fatal(CoreError::new(
+                ErrorCode::Transport,
+                "resource redirect origin rejected",
+            )));
+        }
+        url = target;
+    }
+    Err(TransferFailure::fatal(CoreError::new(
+        ErrorCode::Transport,
+        "resource redirect limit exceeded",
+    )))
+}
+
+fn checked_response(
+    response: &reqwest::Response,
+) -> std::result::Result<StatusCode, TransferFailure> {
+    let status = response.status();
+    if status == StatusCode::FORBIDDEN || status == StatusCode::GONE {
+        let mut error = CoreError::new(ErrorCode::Transport, "resource locator may have expired");
+        error.retryable = true;
+        return Err(TransferFailure::fatal(error));
+    }
+    if status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error() {
+        return Err(TransferFailure::retryable(
+            CoreError::new(ErrorCode::Transport, "transient resource response"),
+            parse_retry_after(response.headers()),
+        ));
+    }
+    if !identity_encoded(response) {
+        return Err(TransferFailure::fatal(CoreError::new(
+            ErrorCode::Transport,
+            "encoded resource response rejected",
+        )));
+    }
+    Ok(status)
+}
+
+async fn finish_stream(
+    file: &tokio::fs::File,
+    path: &Path,
+    sidecar: &Path,
+    checkpoint: &mut ResourceCheckpoint,
+    current: u64,
+    hasher: &Sha256,
+    cancel: &CancellationToken,
+) -> std::result::Result<(), TransferFailure> {
+    checkpoint.complete = false;
+    if checkpoint.expected_total.is_none() {
+        checkpoint.expected_total = Some(current);
+    }
+    flush_stream_progress(file, sidecar, checkpoint, current, hasher)
+        .await
+        .map_err(TransferFailure::fatal)?;
+    let (length, verified) = digest_file(path, cancel)
+        .await
+        .map_err(TransferFailure::fatal)?;
+    if length != checkpoint.durable_bytes || checkpoint.sha256.as_deref() != Some(verified.as_str())
+    {
+        return Err(TransferFailure::fatal(CoreError::new(
+            ErrorCode::Corruption,
+            "resource digest verification failed",
+        )));
+    }
+    checkpoint.complete = true;
+    persist(sidecar, checkpoint)
+        .await
+        .map_err(TransferFailure::fatal)
 }
 
 fn checkpoint_path(path: &Path) -> PathBuf {
@@ -931,8 +1023,9 @@ fn media_request(
 fn identity_encoded(response: &reqwest::Response) -> bool {
     response
         .headers()
-        .get(header::CONTENT_ENCODING)
-        .is_none_or(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
+        .get_all(header::CONTENT_ENCODING)
+        .iter()
+        .all(|encoding| encoding.as_bytes().eq_ignore_ascii_case(b"identity"))
 }
 
 fn allowed_redirect(locator: &ResolvedLocator, url: &Url) -> bool {
@@ -956,9 +1049,11 @@ fn allowed_redirect(locator: &ResolvedLocator, url: &Url) -> bool {
         false
     }
 }
-fn strong_etag(headers: &header::HeaderMap) -> Option<String> {
-    let value = headers.get(header::ETAG)?.to_str().ok()?.trim();
-    is_strong_etag(value).then(|| value.to_owned())
+fn strong_etag(headers: &header::HeaderMap) -> Option<&str> {
+    let values = headers.get_all(header::ETAG);
+    let mut values = values.iter();
+    let value = values.next()?.to_str().ok()?.trim();
+    (values.next().is_none() && is_strong_etag(value)).then_some(value)
 }
 fn is_strong_etag(value: &str) -> bool {
     let bytes = value.as_bytes();
@@ -970,18 +1065,27 @@ fn is_strong_etag(value: &str) -> bool {
             .all(|b| *b == 0x21 || (0x23..=0x7e).contains(b) || *b >= 0x80)
 }
 fn content_range(headers: &header::HeaderMap) -> Option<(u64, u64, Option<u64>)> {
-    let value = headers
-        .get(header::CONTENT_RANGE)?
-        .to_str()
-        .ok()?
-        .strip_prefix("bytes ")?;
+    let values = headers.get_all(header::CONTENT_RANGE);
+    let mut values = values.iter();
+    let value = values.next()?.to_str().ok()?.strip_prefix("bytes ")?;
+    if values.next().is_some() {
+        return None;
+    }
     let (range, total) = value.split_once('/')?;
     let (start, end) = range.split_once('-')?;
-    Some((
-        start.parse().ok()?,
-        end.parse().ok()?,
-        (total != "*").then(|| total.parse().ok()).flatten(),
-    ))
+    let decimal = |value: &str| {
+        value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| value.parse::<u64>().ok())
+            .flatten()
+    };
+    let total = if total == "*" {
+        None
+    } else {
+        Some(decimal(total)?)
+    };
+    Some((decimal(start)?, decimal(end)?, total))
 }
 
 fn unsatisfied_total(headers: &header::HeaderMap) -> Option<u64> {

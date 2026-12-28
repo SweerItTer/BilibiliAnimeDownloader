@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## [2.0.0-alpha.9] - 2026-12-28
+
+### ✨ Features
+
+- Open directly to the download queue in a smaller 960×680 window with a tighter navigation rail.
+- Paste a Bilibili link into the GUI, or opt in to reading the clipboard for a link when the window gains focus.
+- Select episodes in a grid, enter the download speed limit as a value and unit, and save the output folder as the default for that content category.
+- Expand or collapse download groups, set whether groups start collapsed, and select a whole group for bulk queue actions such as start, pause, cancel, or delete.
+- Set a default of 1–128 download threads in Settings and override it for individual downloads in Advanced. Downloads transfer byte ranges in parallel when the source supports safe range requests.
+
+### 🐞 Fixes
+
+- Make the Windows title bar controls more compact and fix minimize, maximize, and close clicks.
+
+### 👷 CI/CD
+
+- Run each target's locked tests and the GUI build as separate jobs in parallel with the CLI/SDK build instead of one serial chain, keeping every check and the `CI result` gate.
+
 ## [2.0.0-alpha.8] - 2026-12-27
 
 ### ✨ Features

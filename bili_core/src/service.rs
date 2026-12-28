@@ -497,6 +497,15 @@ fn media_client(timeout: std::time::Duration, replaying: bool) -> Result<reqwest
     .map_err(|_| CoreError::new(ErrorCode::Transport, "create anonymous media client"))
 }
 fn validate_context(context: &DownloadContext) -> Result<()> {
+    if context
+        .download_threads
+        .is_some_and(|threads| !(1..=MAX_DOWNLOAD_THREADS).contains(&threads))
+    {
+        return Err(CoreError::new(
+            ErrorCode::InvalidInput,
+            "download threads out of range",
+        ));
+    }
     let invalid_profile = context
         .profile_id
         .as_ref()
@@ -1929,6 +1938,11 @@ impl Worker {
                 }
             }
         }
+        let threads = plan
+            .context
+            .as_ref()
+            .and_then(|context| context.download_threads)
+            .unwrap_or(1);
         for (index, (locator, resource)) in locators.iter().zip(&mut resources).enumerate() {
             let base = contributions
                 .iter()
@@ -1953,13 +1967,6 @@ impl Worker {
                             )
                         })?
                 };
-                let permit = tokio::select! {
-                    _=self.cancel.cancelled()=>return Err(CoreError::new(ErrorCode::Cancelled,"download cancelled")),
-                    permit=self.connections.acquire()=>match permit {
-                        Ok(permit)=>permit,
-                        Err(_)=>return Err(CoreError::new(ErrorCode::Shutdown,"connection limiter closed")),
-                    }
-                };
                 let sender = self.commands.clone();
                 let id = self.id();
                 let result = resource
@@ -1972,13 +1979,16 @@ impl Worker {
                             budget: self.budget.as_deref(),
                         },
                         &self.config.retry,
+                        Some(crate::download::TransferConcurrency {
+                            connections: &self.connections,
+                            threads,
+                        }),
                         move |progress| {
                             let _ = sender
                                 .try_send(Command::Progress(id, add_progress(base, progress)));
                         },
                     )
                     .await;
-                drop(permit);
                 contributions[index] = resource.retained_progress(current);
                 self.report_progress(add_progress(base, contributions[index]))
                     .await?;
@@ -2121,11 +2131,175 @@ mod lifecycle_tests {
                     rate_limit: Some(1024),
                 }),
                 profile_id: None,
+                download_threads: None,
             }),
         };
         plan.fingerprint = crate::api::plan_fingerprint(&plan).unwrap();
         plan
     }
+
+    #[tokio::test]
+    async fn download_thread_bounds_apply_before_auth_and_queue_mutation() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = CoreConfig::new(root.path().join("state"), root.path().join("out"));
+        let replay = root.path().join("replay.json");
+        std::fs::write(
+            &replay,
+            br#"{"schema_version":1,"responses":[{"path":"/unused","body":{}}]}"#,
+        )
+        .unwrap();
+        config.api_replay = Some(crate::OfflineApiReplay::load(&replay).unwrap());
+        let core = Core::new(config.clone(), Handle::current()).unwrap();
+        let mut admitted = Vec::new();
+        for (threads, valid) in [(0, false), (129, false), (1, true), (128, true)] {
+            let mut plan = offline_plan(root.path().join(format!("{threads}.mp4")));
+            let context = plan.context.as_mut().unwrap();
+            context.download_threads = Some(threads);
+            // A missing explicit profile distinguishes reaching auth from
+            // rejecting the thread count, without contacting the API.
+            context.profile_id = Some("missing-profile".into());
+            let error = core
+                .plan_with_context(
+                    DownloadSelection {
+                        part: plan.part.clone(),
+                        title: plan.title.clone(),
+                        quality: None,
+                        video_representation: None,
+                        audio_representation: None,
+                        codec: None,
+                        dynamic_range: None,
+                        output: None,
+                        merge: plan.merge,
+                        sidecars: plan.sidecars.clone(),
+                        keep_temp: plan.keep_temp,
+                    },
+                    context.clone(),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(
+                error.code,
+                if valid {
+                    ErrorCode::LoginRequired
+                } else {
+                    ErrorCode::InvalidInput
+                },
+                "{threads}"
+            );
+            let result = core.enqueue(plan).await;
+            if valid {
+                admitted.push((result.unwrap(), threads));
+            } else {
+                assert_eq!(result.unwrap_err().code, ErrorCode::InvalidInput);
+                assert!(core.jobs().borrow().jobs.is_empty());
+            }
+        }
+        core.shutdown(StopMode::Pause).await.unwrap();
+
+        let reopened = Core::new(config, Handle::current()).unwrap();
+        let jobs = reopened.jobs().borrow().jobs.clone();
+        assert_eq!(jobs.len(), admitted.len());
+        for (id, threads) in admitted {
+            let job = jobs.iter().find(|job| job.id == id).unwrap();
+            let context = job.plan.as_ref().unwrap().context.as_ref().unwrap();
+            assert_eq!(context.download_threads, Some(threads));
+        }
+        reopened.shutdown(StopMode::Pause).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_download_context_resumes_with_a_serial_get() {
+        use tokio::{
+            io::{AsyncReadExt, AsyncWriteExt},
+            net::TcpListener,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let config = CoreConfig::new(root.path().join("state"), root.path().join("out"));
+        let id = JobId::new();
+        let mut plan = offline_plan(root.path().join("legacy.mp4"));
+        plan.context = Some(
+            serde_json::from_value(serde_json::json!({
+                "project": null,
+                "batch": null,
+                "profile_id": null
+            }))
+            .unwrap(),
+        );
+        let mut record = JobRecord::planned(id, plan);
+        record.resources.push(ResourceRecord {
+            name: "resource-0.media".into(),
+            identity: "legacy-resource".into(),
+        });
+        let journal = Journal::open(&config.state_dir, StateMode::ReadWrite).unwrap();
+        journal.save(1, &mut [record], None).unwrap();
+        drop(journal);
+
+        let journal = Arc::new(Journal::open(&config.state_dir, StateMode::ReadWrite).unwrap());
+        let (_, mut recovered) = journal.load().unwrap();
+        let record = recovered.pop().unwrap();
+        let plan = record.snapshot.plan.as_ref().unwrap().clone();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let credentials = Arc::new(RwLock::new(CredentialJar::default()));
+        let connections = Arc::new(Semaphore::new(config.max_connections));
+        let (commands, _updates) = mpsc::channel(16);
+        let worker = Worker {
+            record,
+            journal,
+            commands,
+            api: Arc::new(Api::new(
+                client.clone(),
+                credentials.clone(),
+                connections.clone(),
+                config.retry.clone(),
+            )),
+            auth: Arc::new(Mutex::new(AuthManager::new(
+                client.clone(),
+                credentials.clone(),
+                config.credential_store.clone(),
+                connections.clone(),
+            ))),
+            client: client.clone(),
+            sidecar_client: client,
+            credentials,
+            budget: None,
+            connections,
+            merges: Arc::new(Semaphore::new(1)),
+            config,
+            cancel: CancellationToken::new(),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let locators = [crate::api::ResolvedLocator {
+            url: format!("http://{address}/legacy").parse().unwrap(),
+            referer: "https://www.bilibili.com/".into(),
+            identity: "legacy-resource".into(),
+            expected_size: None,
+            duration_ms: None,
+            allowed_origins: Vec::new(),
+        }];
+        let serve = async {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
+            assert!(request.starts_with("get /legacy "), "{request}");
+            assert!(!request.contains("\r\nrange:"), "{request}");
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nConnection: close\r\n\r\nold")
+                .await
+                .unwrap();
+        };
+        let (paths, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(worker.transfer_resources(&plan, &locators), serve)
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&paths.unwrap()[0]).unwrap(), b"old");
+    }
+
     #[tokio::test]
     async fn durable_context_time_and_record_only_removal_survive_recovery() {
         let root = tempfile::tempdir().unwrap();

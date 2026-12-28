@@ -1,8 +1,8 @@
 use crate::prefs::GuiPrefs;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, Div, ElementId, InteractiveElement, ParentElement, Rgba, SharedString, Stateful,
-    StatefulInteractiveElement, Styled,
+    div, px, rgb, App, ClickEvent, Div, ElementId, InteractiveElement, ParentElement, Rgba,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea,
 };
 use gpui_component::StyledExt;
 
@@ -102,6 +102,40 @@ pub(super) fn action_button(
                 .focus(move |s| s.border_color(p.accent))
         })
         .child(label.into())
+}
+
+/// A window caption control.
+///
+/// It must stay unfocusable: a focusable div prevents the mouse-down default, which stops GPUI
+/// from recording the non-client press that performs the control on Windows.
+///
+/// On Windows, `window_control_area` lets the platform act once Windows identifies the control.
+/// GPUI 0.2.2 answers `WM_NCHITTEST` from the last dispatched mouse position rather than the
+/// queried point, so a click that arrives without a prior mouse move at the button is reported
+/// as client area. The click listener covers that path; it never doubles up, because a
+/// non-client press is consumed by the platform and is not dispatched as a click.
+pub(super) fn caption_button(
+    id: &'static str,
+    label: &'static str,
+    area: WindowControlArea,
+    p: Palette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .h_full()
+        .w(px(40.))
+        .text_sm()
+        .text_color(p.text)
+        .cursor_pointer()
+        .hover(move |s| s.bg(p.tint))
+        .when(cfg!(windows), |el| el.window_control_area(area))
+        .on_click(on_click)
+        .child(label)
 }
 
 pub(super) fn heading(title: impl Into<SharedString>, p: Palette) -> Div {

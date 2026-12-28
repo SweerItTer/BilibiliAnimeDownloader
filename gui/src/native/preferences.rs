@@ -5,23 +5,26 @@ use super::{
 use crate::{
     backend::{Operation, Outcome},
     prefs::{
-        sanitize_download_rate, AppearanceMode, BackgroundScope, GuiPrefs, StartPage,
-        UpdateChannel, THEMES,
+        parse_download_threads, sanitize_download_rate, AppearanceMode, BackgroundScope, GuiPrefs,
+        UpdateChannel, DOWNLOAD_THREADS_ERROR, THEMES,
     },
     update::{self, Status},
 };
 use bili_core::{
     auth::{ProfileValidity, QrStatus},
-    AuthSnapshot,
+    AuthSnapshot, SearchCategory,
 };
 use gpui::{
     div, img, prelude::*, px, relative, AnyElement, Context, Div, ElementId, Entity, ObjectFit,
     PathPromptOptions, RenderImage, SharedString, Window,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::{
+    input::{Input, InputEvent, InputState},
+    switch::Switch,
+};
 use image::{imageops, RgbaImage};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -53,6 +56,7 @@ enum AccountAction {
 pub(super) struct PreferencesView {
     output: Entity<InputState>,
     rate: Entity<InputState>,
+    threads: Entity<InputState>,
     inputs_initialized: bool,
     scale: Option<f32>,
     section: usize,
@@ -73,9 +77,17 @@ pub(super) struct PreferencesView {
 
 impl PreferencesView {
     pub(super) fn new(window: &mut Window, cx: &mut Context<App>) -> Self {
+        let threads = cx.new(|cx| InputState::new(window, cx).placeholder("1–128"));
+        cx.subscribe_in(&threads, window, |_, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             output: cx.new(|cx| InputState::new(window, cx).placeholder("输入绝对路径")),
             rate: cx.new(|cx| InputState::new(window, cx).placeholder("MiB/s")),
+            threads,
             inputs_initialized: false,
             scale: None,
             section: 0,
@@ -338,6 +350,41 @@ impl App {
         )
     }
 
+    fn preference_switch(
+        &self,
+        id: &'static str,
+        text: &'static str,
+        checked: bool,
+        cx: &mut Context<Self>,
+        change: fn(&mut Self, bool),
+    ) -> impl IntoElement {
+        let p = self.palette();
+        let update = move |app: &mut Self, checked, cx: &mut Context<Self>| {
+            change(app, checked);
+            app.persist(cx);
+        };
+        div()
+            .id((id, 0usize))
+            .focusable()
+            .tab_stop(true)
+            .rounded(px(4.))
+            .border_1()
+            .border_color(gpui::rgba(0))
+            .focus(move |el| el.border_color(p.accent))
+            // Switch handles pointer input; the focusable wrapper supplies Enter and Space.
+            .on_click(cx.listener(move |app, click, _, cx| {
+                if matches!(click, gpui::ClickEvent::Keyboard(_)) {
+                    update(app, !checked, cx);
+                }
+            }))
+            .child(
+                Switch::new(id)
+                    .label(text)
+                    .checked(checked)
+                    .on_click(cx.listener(move |app, checked, _, cx| update(app, *checked, cx))),
+            )
+    }
+
     fn setting_value(
         &self,
         id: &'static str,
@@ -422,6 +469,9 @@ impl App {
             self.settings.rate.update(cx, |input, cx| {
                 input.set_value(self.prefs.default_download_rate_mib.to_string(), window, cx)
             });
+            self.settings.threads.update(cx, |input, cx| {
+                input.set_value(self.prefs.default_download_threads.to_string(), window, cx)
+            });
         }
         let p = self.palette();
         let mut tabs = row();
@@ -462,18 +512,27 @@ impl App {
         scroll(
             "preferences-scroll",
             stack()
-                .child(row().justify_between().child(heading("设置", p)).child(
-                    self.preference_button(
-                        "about",
-                        "关于与更新",
-                        false,
-                        true,
-                        cx,
-                        |app, _, cx| {
-                            app.navigate(Page::About, cx);
-                        },
+                .child(
+                    row().justify_between().child(heading("设置", p)).child(
+                        row()
+                            .child(self.preference_button(
+                                "account",
+                                "账号",
+                                false,
+                                true,
+                                cx,
+                                |app, _, cx| app.open_account(None, cx),
+                            ))
+                            .child(self.preference_button(
+                                "about",
+                                "关于与更新",
+                                false,
+                                true,
+                                cx,
+                                |app, _, cx| app.navigate(Page::About, cx),
+                            )),
                     ),
-                ))
+                )
                 .child(tabs)
                 .child(section),
         )
@@ -776,6 +835,7 @@ impl App {
             .parse::<f64>()
             .ok()
             .filter(|rate| (0. ..=crate::prefs::MAX_DOWNLOAD_RATE_MIB).contains(rate));
+        let threads = parse_download_threads(self.settings.threads.read(cx).value().as_ref());
         card(p)
             .child(heading("下载位置", p))
             .child(note(
@@ -832,28 +892,37 @@ impl App {
                         .child("请输入 0 至 10240 之间的数字。"),
                 )
             })
+            .child(label("默认下载线程数"))
+            .child(
+                row()
+                    .child(div().w(px(170.)).child(Input::new(&self.settings.threads)))
+                    .child(
+                        self.preference_button(
+                            "threads-apply",
+                            "应用默认线程数",
+                            true,
+                            threads.is_some_and(|threads| {
+                                threads != self.prefs.default_download_threads
+                            }),
+                            cx,
+                            move |app, _, cx| {
+                                if let Some(threads) = threads {
+                                    app.prefs.default_download_threads = threads;
+                                    app.persist(cx);
+                                }
+                            },
+                        ),
+                    ),
+            )
+            .child(note("新下载未指定线程数时使用此值，不影响已有任务。", p))
+            .when(threads.is_none(), |panel| {
+                panel.child(div().text_color(p.danger).child(DOWNLOAD_THREADS_ERROR))
+            })
     }
 
     fn render_layout(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
         let scale = self.settings.scale.unwrap_or(self.prefs.ui_scale);
-        let mut startup = row().child(label("启动页面"));
-        for (index, (page, text)) in [(StartPage::Discover, "发现"), (StartPage::Queue, "下载")]
-            .into_iter()
-            .enumerate()
-        {
-            startup = startup.child(self.preference_button(
-                ("start-page", index),
-                text,
-                self.prefs.start_page == page,
-                true,
-                cx,
-                move |app, _, cx| {
-                    app.prefs.start_page = page;
-                    app.persist(cx);
-                },
-            ));
-        }
         card(p)
             .child(heading("界面与动效", p))
             .child(row().child(self.toggle(
@@ -892,7 +961,6 @@ impl App {
                     app.persist(cx);
                 },
             )))
-            .child(startup)
             .child(row().child(self.toggle(
                 "confirm-close",
                 "关闭窗口前先确认",
@@ -900,6 +968,25 @@ impl App {
                 cx,
                 |app| app.prefs.confirm_close = !app.prefs.confirm_close,
             )))
+            .child(row().child(self.preference_switch(
+                "check-clipboard",
+                "检查剪贴板中的 B 站链接",
+                self.prefs.check_clipboard,
+                cx,
+                |app, checked| app.prefs.check_clipboard = checked,
+            )))
+            .child(note(
+                "仅在窗口获得焦点时读取一次；识别到新链接时打开新建下载。",
+                p,
+            ))
+            .child(row().child(self.preference_switch(
+                "list-collapsed",
+                "列表默认折叠",
+                self.prefs.list_collapsed,
+                cx,
+                |app, checked| app.prefs.list_collapsed = checked,
+            )))
+            .child(note("记住每个剧集手动选择的展开或折叠状态。", p))
     }
 
     pub(super) fn render_about(
@@ -1490,6 +1577,35 @@ impl App {
         self.output = path.clone();
         self.prefs.output = Some(path);
         self.persist(cx);
+    }
+
+    /// Persist `path` as the default for one content category, keyed by the
+    /// `SearchCategory` serde name. Falls back to nothing when `category` is
+    /// `All`: "all" is not a category the user can set a default for.
+    pub(super) fn set_category_output(
+        &mut self,
+        category: SearchCategory,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if category == SearchCategory::All {
+            return;
+        }
+        let key = serde_json::to_value(category)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned));
+        if let Some(key) = key {
+            self.prefs.category_output.insert(key, path);
+            self.persist(cx);
+        }
+    }
+
+    /// The stored default for `category`, if the user set one.
+    pub(super) fn category_output(&self, category: SearchCategory) -> Option<&Path> {
+        let key = serde_json::to_value(category)
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))?;
+        self.prefs.category_output.get(&key).map(PathBuf::as_path)
     }
 
     pub(super) fn preferences_outcome(

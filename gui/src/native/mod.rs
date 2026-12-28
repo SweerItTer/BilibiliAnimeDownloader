@@ -5,46 +5,39 @@ mod widgets;
 
 use crate::{
     backend::{self, Bridge, Command, Event, Operation, Outcome},
-    prefs::{BackgroundScope, GuiPrefs, StartPage},
+    prefs::{BackgroundScope, GuiPrefs},
     update::{self, Status, UpdateState},
 };
 use bili_core::{AuthSnapshot, ErrorCode, JobAction, JobId, QueueSnapshot};
 use discover::DiscoverView;
 use downloads::QueueView;
 use gpui::{
-    div, img, prelude::FluentBuilder, px, rgba, Context, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit, ParentElement, Render,
-    RenderImage, Rgba, StatefulInteractiveElement, Styled, StyledImage, Window, WindowAppearance,
-    WindowControlArea,
+    div, img, prelude::FluentBuilder, px, rgba, AppContext, Context, Entity, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit,
+    ParentElement, Render, Rgba, StatefulInteractiveElement, Styled, StyledImage, Subscription,
+    Window, WindowAppearance, WindowControlArea,
 };
-use gpui_component::{dialog::DialogButtonProps, Root, StyledExt, Theme, ThemeMode, WindowExt};
+use gpui_component::{
+    dialog::DialogButtonProps,
+    input::{Input, InputEvent, InputState},
+    Root, StyledExt, Theme, ThemeMode, WindowExt,
+};
 use preferences::PreferencesView;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     path::PathBuf,
     sync::{mpsc::Sender, Arc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use widgets::{button, heading, Palette};
+use widgets::{button, caption_button, heading, Palette};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    Discover,
+    NewDownload,
     Downloads,
     Settings,
     About,
     Account,
-}
-
-type Cover = Option<Arc<RenderImage>>;
-
-const COVER_BYTES: usize = 32 * 1024 * 1024;
-const COVER_ENTRIES: usize = 64;
-
-struct CoverEntry {
-    image: Cover,
-    used: u64,
-    bytes: usize,
 }
 
 pub struct App {
@@ -75,12 +68,12 @@ pub struct App {
     error: Option<String>,
     notice: Option<&'static str>,
     discover: DiscoverView,
+    download_link: Entity<InputState>,
+    last_clipboard: Option<String>,
+    queued_clipboard: Option<String>,
+    _window_activation: Subscription,
     queue: QueueView,
     settings: PreferencesView,
-    covers: HashMap<String, CoverEntry>,
-    cover_bytes: usize,
-    cover_clock: u64,
-    cover_requests: HashSet<String>,
     confirming_close: bool,
     closing: bool,
     stopped: bool,
@@ -123,6 +116,29 @@ impl App {
             cx.notify();
         })
         .detach();
+        let download_link = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("粘贴链接 / BV / av / ep / ss，回车解析")
+        });
+        cx.subscribe_in(&download_link, window, |app, input, event, _, cx| {
+            if matches!(event, InputEvent::PressEnter { secondary: false }) {
+                app.resolve_download(&input.read(cx).value(), false, cx);
+            }
+        })
+        .detach();
+        let window_activation = cx.observe_window_activation(window, |app, window, cx| {
+            if !window.is_window_active() || !app.prefs.check_clipboard {
+                return;
+            }
+            let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+                return;
+            };
+            let text = text.trim();
+            if text.is_empty() || app.last_clipboard.as_deref() == Some(text) {
+                return;
+            }
+            app.last_clipboard = Some(text.to_owned());
+            app.resolve_download(text, true, cx);
+        });
         let wake = bridge.as_ref().map(|bridge| Arc::clone(&bridge.changed));
         cx.spawn_in(window, async move |weak, cx| loop {
             let interval = match weak.update_in(cx, |app, window, cx| app.collect(window, cx)) {
@@ -147,15 +163,11 @@ impl App {
             restart_after_shutdown: None,
             focus,
             native_picker_open: false,
-            page: if prefs.start_page == StartPage::Queue {
-                Page::Downloads
-            } else {
-                Page::Discover
-            },
+            page: Page::Downloads,
             navigation: 0,
             request_navigation: 0,
             prefs,
-            account_return: Page::Discover,
+            account_return: Page::Downloads,
             account_for: None,
             auth: None,
             ready: false,
@@ -169,12 +181,12 @@ impl App {
             error: startup_error,
             notice: None,
             discover: DiscoverView::new(window, cx),
+            download_link,
+            last_clipboard: None,
+            queued_clipboard: None,
+            _window_activation: window_activation,
             queue: QueueView::default(),
             settings: PreferencesView::new(window, cx),
-            covers: HashMap::new(),
-            cover_bytes: 0,
-            cover_clock: 0,
-            cover_requests: HashSet::new(),
             confirming_close: false,
             closing: false,
             stopped: false,
@@ -214,13 +226,7 @@ impl App {
             && !self.closing
             && (!needs_current_queue || self.awaiting_snapshot.is_empty())
         {
-            let discovery = matches!(
-                &operation,
-                Operation::Search(_)
-                    | Operation::Resolve(_)
-                    | Operation::Browse(_)
-                    | Operation::BrowseConditions(_)
-            );
+            let discovery = matches!(&operation, Operation::Resolve(_));
             if self.send(Command::Run(operation)) {
                 self.pending = true;
                 self.pending_since = Some(Instant::now());
@@ -259,6 +265,9 @@ impl App {
 
     fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page != page {
+            if self.page == Page::NewDownload {
+                self.save_config_draft(cx);
+            }
             self.page = page;
             self.navigation = self.navigation.wrapping_add(1);
         }
@@ -280,7 +289,7 @@ impl App {
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         let key = stroke.key.as_str();
-        if !matches!(key, "h" | "u" | "/")
+        if key != "u"
             || stroke.modifiers.number_of_modifiers() != 0
             || event.is_held
             || !stroke
@@ -291,14 +300,10 @@ impl App {
         {
             return;
         }
-        if key == "u" {
-            if self.page == Page::Account {
-                return;
-            }
-            self.open_account(None, cx);
-        } else {
-            self.open_discovery_home(key == "/", cx);
+        if self.page == Page::Account {
+            return;
         }
+        self.open_account(None, cx);
         cx.stop_propagation();
     }
 
@@ -361,6 +366,13 @@ impl App {
                     break;
                 }
                 _ => break,
+            }
+        }
+        if !self.prefs.check_clipboard {
+            self.queued_clipboard = None;
+        } else if self.discover_available() {
+            if let Some(text) = self.queued_clipboard.take() {
+                self.resolve_download(&text, true, cx);
             }
         }
         if !self.closing && self.prefs.update.check_updates && self.updates.automatic_due() {
@@ -427,45 +439,6 @@ impl App {
                     self.preferences_login(snapshot, window, cx);
                 }
             }
-            Event::Cover { url, image } => {
-                self.cover_requests.remove(&url);
-                let bytes = image.as_ref().map_or(0, |buffer| buffer.as_raw().len());
-                while self.covers.len() >= COVER_ENTRIES || self.cover_bytes + bytes > COVER_BYTES {
-                    let Some(old) = self
-                        .covers
-                        .iter()
-                        .min_by_key(|(_, entry)| entry.used)
-                        .map(|(url, _)| url.clone())
-                    else {
-                        break;
-                    };
-                    if let Some(entry) = self.covers.remove(&old) {
-                        self.cover_bytes -= entry.bytes;
-                        if let Some(image) = entry.image {
-                            let _ = window.drop_image(image);
-                        }
-                    }
-                }
-                let image = image.map(|mut buffer| {
-                    for pixel in buffer.pixels_mut() {
-                        pixel.0.swap(0, 2);
-                    }
-                    Arc::new(RenderImage::new([image::Frame::new(buffer)]))
-                });
-                self.cover_clock += 1;
-                self.cover_bytes += bytes;
-                self.covers.insert(
-                    url,
-                    CoverEntry {
-                        image,
-                        bytes,
-                        used: self.cover_clock,
-                    },
-                );
-            }
-            Event::CoverDeferred { url } => {
-                self.cover_requests.remove(&url);
-            }
             Event::Controlled(id, result) => {
                 self.controls.remove(&id);
                 if let Err(error) = result {
@@ -491,8 +464,7 @@ impl App {
                         }
                     }
                     Err(error) => {
-                        let shown_in_discover =
-                            self.discover_failed(&error) && self.page == Page::Discover;
+                        let shown_in_discover = self.discover_failed(&error);
                         self.preferences_operation_failed(cx);
                         if !shown_in_discover && error.code != ErrorCode::Cancelled {
                             let mut message = backend::error_message(&error);
@@ -535,27 +507,6 @@ impl App {
         {
             self.preferences_outcome(outcome, window, cx);
         }
-    }
-
-    fn cover(&mut self, url: &str) -> Cover {
-        if let Some(entry) = self.covers.get_mut(url) {
-            self.cover_clock += 1;
-            entry.used = self.cover_clock;
-            return entry.image.clone();
-        }
-        if !url.is_empty()
-            && self.ready
-            && !self.closing
-            && self.cover_requests.len() < 16
-            && !self.cover_requests.contains(url)
-            && self
-                .bridge
-                .as_ref()
-                .is_some_and(|bridge| bridge.send(Command::Cover(url.into())).is_ok())
-        {
-            self.cover_requests.insert(url.into());
-        }
-        None
     }
 
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -680,20 +631,14 @@ impl Render for App {
         let rail_width = if narrow { 144. } else { 192. };
         let rail = self.settings.background(&self.prefs, cx);
         let has_background = rail.is_some();
-        let account = self
-            .auth
-            .as_ref()
-            .and_then(|auth| auth.account.as_ref())
-            .map_or("访客", |account| account.name.as_str())
-            .to_owned();
         let mut nav = div()
             .id("navigation")
             .flex()
             .flex_col()
             .flex_shrink_0()
             .w(px(rail_width))
-            .p_3()
-            .gap_2()
+            .p_2()
+            .gap_1()
             .bg(
                 if has_background && self.prefs.background_scope == BackgroundScope::Full {
                     Rgba { a: 0.86, ..p.rail }
@@ -702,19 +647,17 @@ impl Render for App {
                 },
             );
         for (id, label, page) in [
-            ("discover", "发现", Page::Discover),
             ("downloads", "下载", Page::Downloads),
             ("settings", "设置", Page::Settings),
         ] {
-            let selected =
-                self.page == page || (page == Page::Settings && self.page == Page::About);
+            let selected = self.page == page
+                || (page == Page::Settings && matches!(self.page, Page::About | Page::Account));
             nav = nav.child(
                 div()
                     .id(id)
                     .focusable()
                     .tab_stop(true)
-                    .cursor_pointer()
-                    .h(px(40.))
+                    .h(px(34.))
                     .px_3()
                     .rounded(px(8.))
                     .flex()
@@ -727,10 +670,6 @@ impl Render for App {
                     .on_click(cx.listener(move |app, _, _, cx| app.navigate(page, cx))),
             );
         }
-        nav = nav.child(div().flex_1()).child(
-            button("account", account, p, self.page == Page::Account)
-                .on_click(cx.listener(|app, _, _, cx| app.open_account(None, cx))),
-        );
         let title = div()
             .h(px(32.))
             .flex_shrink_0()
@@ -762,39 +701,43 @@ impl Render for App {
                         })
                     }),
             )
-            .child(
-                button("minimize", "−", p, false)
-                    .min_h(px(24.))
-                    .when(cfg!(windows), |el| {
-                        el.window_control_area(WindowControlArea::Min)
-                    })
-                    .when(!cfg!(windows), |el| {
-                        el.on_click(|_, window, _| window.minimize_window())
-                    }),
-            )
-            .child(
-                button("maximize", "□", p, false)
-                    .min_h(px(24.))
-                    .when(cfg!(windows), |el| {
-                        el.window_control_area(WindowControlArea::Max)
-                    })
-                    .when(!cfg!(windows), |el| {
-                        el.on_click(|_, window, _| window.zoom_window())
-                    }),
-            )
-            .child(
-                button("close", "×", p, false)
-                    .min_h(px(24.))
-                    .when(cfg!(windows), |el| {
-                        el.window_control_area(WindowControlArea::Close)
-                    })
-                    .when(!cfg!(windows), |el| {
-                        el.on_click(cx.listener(|app, _, window, cx| app.request_close(window, cx)))
-                    }),
-            );
+            .child(caption_button(
+                "minimize",
+                "−",
+                WindowControlArea::Min,
+                p,
+                cx.listener(|_, _, window, _| window.minimize_window()),
+            ))
+            .child(caption_button(
+                "maximize",
+                "□",
+                WindowControlArea::Max,
+                p,
+                cx.listener(|_, _, window, _| window.zoom_window()),
+            ))
+            .child(caption_button(
+                "close",
+                "×",
+                WindowControlArea::Close,
+                p,
+                cx.listener(|app, _, window, cx| app.request_close(window, cx)),
+            ));
         let page = match self.page {
-            Page::Discover => self.render_discover(window, cx),
-            Page::Downloads => self.render_downloads(window, cx),
+            Page::Downloads => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .gap_3()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .child(Input::new(&self.download_link).disabled(!self.discover_available()))
+                        .child(self.discover_status(p, cx)),
+                )
+                .child(self.render_downloads(window, cx))
+                .into_any_element(),
+            Page::NewDownload => self.render_config(window, p, cx).into_any_element(),
             Page::Settings => self.render_preferences(window, cx),
             Page::About => self.render_about(window, cx),
             Page::Account => self.render_accounts(window, cx),

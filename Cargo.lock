@@ -1193,7 +1193,7 @@ version = "0.1.0"
 
 [[package]]
 name = "core-cli"
-version = "2.0.0-alpha.8"
+version = "2.0.0-alpha.9"
 dependencies = [
  "bili_core",
  "clap",
@@ -2796,7 +2796,7 @@ checksum = "12101ecc8225ea6d675bc70263074eab6169079621c2186fe0c66590b2df9681"
 
 [[package]]
 name = "gui"
-version = "2.0.0-alpha.8"
+version = "2.0.0-alpha.9"
 dependencies = [
  "bili_core",
  "directories",

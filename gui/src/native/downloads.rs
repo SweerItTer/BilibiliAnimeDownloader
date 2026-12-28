@@ -1,26 +1,30 @@
-//! Downloads projects derived from the core queue; all mutations go through the bridge.
+//! Downloads queue grouped by source project; all mutations go through the bridge.
 use super::{
     widgets::{action_button, button, heading, Palette},
     App, Page,
 };
 use crate::backend::{self, Operation, Outcome};
 use bili_core::{
-    ContentRef, ErrorCode, JobAction, JobId, JobPhase, JobSnapshot, OutputInfo, RemoveMode,
-    SearchCategory, SourceProject,
+    ContentRef, ErrorCode, JobAction, JobId, JobPhase, JobSnapshot, OutputInfo, QueueSnapshot,
+    RemoveMode, SearchCategory, SourceProject,
 };
 use gpui::{
-    div, img, prelude::*, px, relative, AnyElement, ClickEvent, Div, ObjectFit, SharedString,
-    Stateful, Window,
+    div, prelude::*, px, relative, AnyElement, ClickEvent, Div, FontFeatures, FontWeight,
+    SharedString, Stateful, Task, TextAlign, Window,
 };
 use gpui_component::{
     button::{Button, ButtonVariant},
+    checkbox::Checkbox,
     dialog::DialogButtonProps,
     radio::Radio,
     Disableable, WindowExt,
 };
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
     path::Path,
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -30,9 +34,8 @@ enum Filter {
     Failed,
     Completed,
 }
-
 impl Filter {
-    fn of(job: &JobSnapshot) -> Self {
+    fn of(job: &JobSnapshot) -> Filter {
         if matches!(job.phase, JobPhase::Failed | JobPhase::NeedsAttention)
             || job
                 .components
@@ -48,6 +51,15 @@ impl Filter {
     }
 }
 
+/// `(进行中, 失败, 已完成)` task counts for the Discover home summary.
+pub(super) fn queue_counts(snapshot: &QueueSnapshot) -> [usize; 3] {
+    let mut counts = [0; 3];
+    for job in &snapshot.jobs {
+        counts[Filter::of(job) as usize] += 1;
+    }
+    counts
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum ProjectKey {
     Source(ContentRef),
@@ -61,15 +73,6 @@ impl ProjectKey {
         })
     }
 
-    fn matches(&self, job: &JobSnapshot) -> bool {
-        match self {
-            Self::Source(reference) => {
-                project_meta(job).is_some_and(|meta| meta.reference == *reference)
-            }
-            Self::Legacy(id) => job.id == *id && project_meta(job).is_none(),
-        }
-    }
-
     fn label(&self) -> String {
         match self {
             Self::Source(ContentRef::Video(id)) => format!("av{id}"),
@@ -80,24 +83,38 @@ impl ProjectKey {
     }
 }
 
-struct Project<'a> {
-    key: ProjectKey,
-    count: usize,
-    latest: Option<u64>,
+struct Group<'a> {
+    key: String,
+    title: String,
+    kind: Option<SearchCategory>,
     jobs: Vec<&'a JobSnapshot>,
 }
+
+#[derive(Debug, PartialEq)]
+struct GroupProgress {
+    done_eps: usize,
+    total_eps: usize,
+    bytes_done: u64,
+    bytes_total: Option<u64>,
+    fill: Option<f32>,
+}
+
+struct Sample((Instant, u64));
+
+const SPEED_WINDOW: Duration = Duration::from_secs(2);
+const SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 
 #[derive(Clone)]
 enum DeleteTarget {
     Job(JobId),
-    Project(ProjectKey),
+    Jobs(Vec<JobId>),
 }
 
 impl DeleteTarget {
     fn matches(&self, job: &JobSnapshot) -> bool {
         match self {
             Self::Job(id) => job.id == *id,
-            Self::Project(key) => key.matches(job),
+            Self::Jobs(ids) => ids.contains(&job.id),
         }
     }
 }
@@ -107,8 +124,9 @@ pub(super) struct QueueView {
     filter: Filter,
     kind: Option<SearchCategory>,
     oldest_first: bool,
-    project: Option<ProjectKey>,
-    directories: Option<ProjectKey>,
+    checked: HashSet<JobId>,
+    samples: HashMap<JobId, Vec<Sample>>,
+    speed_refresh: Option<Task<()>>,
     error_details: HashSet<JobId>,
     recycle: bool,
     removal: Option<(String, Option<String>)>,
@@ -129,6 +147,105 @@ fn job_title(job: &JobSnapshot) -> String {
                 .map(|name| name.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| format!("任务 {}", job.id))
+}
+
+fn group_key(job: &JobSnapshot) -> String {
+    ProjectKey::of(job).label()
+}
+
+fn group_jobs(
+    jobs: &[Arc<JobSnapshot>],
+    filter: Filter,
+    kind: Option<SearchCategory>,
+    oldest_first: bool,
+) -> Vec<Group<'_>> {
+    let mut groups = Vec::new();
+    let mut positions = HashMap::new();
+    for job in jobs {
+        if Filter::of(job) != filter {
+            continue;
+        }
+        let meta = project_meta(job);
+        let category = meta.and_then(|meta| meta.category);
+        if kind.is_some() && kind != category {
+            continue;
+        }
+        let position = *positions.entry(ProjectKey::of(job)).or_insert_with(|| {
+            let position = groups.len();
+            groups.push(Group {
+                key: group_key(job),
+                title: meta.map_or_else(|| job_title(job), |meta| meta.title.clone()),
+                kind: category,
+                jobs: Vec::new(),
+            });
+            position
+        });
+        groups[position].jobs.push(job);
+    }
+    for group in &mut groups {
+        if oldest_first {
+            group
+                .jobs
+                .sort_by_key(|job| (job.created_at.is_none(), job.created_at));
+        } else {
+            group.jobs.sort_by_key(|job| Reverse(job.created_at));
+        }
+    }
+    groups
+}
+
+fn group_progress(group: &Group<'_>) -> GroupProgress {
+    let mut done_eps = 0;
+    let mut bytes_done = 0_u128;
+    let mut bytes_total = Some(0_u64);
+    let mut positive_totals = true;
+    for job in &group.jobs {
+        done_eps += usize::from(job.phase == JobPhase::Completed);
+        bytes_done += u128::from(job.downloaded);
+        bytes_total = bytes_total
+            .zip(job.total)
+            .and_then(|(sum, total)| sum.checked_add(total));
+        positive_totals &= job.total.is_some_and(|total| total > 0);
+    }
+    let fill = bytes_total
+        .filter(|&total| positive_totals && total > 0 && bytes_done <= u128::from(total))
+        .map(|total| (bytes_done as f64 / total as f64) as f32);
+    GroupProgress {
+        done_eps,
+        total_eps: group.jobs.len(),
+        bytes_done: u64::try_from(bytes_done).unwrap_or(u64::MAX),
+        bytes_total,
+        fill,
+    }
+}
+
+fn speed(samples: &[(Instant, u64)]) -> Option<f64> {
+    let &(end, downloaded) = samples.last()?;
+    let &(start, previous) = samples
+        .iter()
+        .find(|(time, _)| end.duration_since(*time) <= SPEED_WINDOW)?;
+    let elapsed = end.duration_since(start);
+    if elapsed.is_zero() {
+        return None;
+    }
+    Some(downloaded.checked_sub(previous)? as f64 / elapsed.as_secs_f64())
+}
+
+fn effective_checked(checked: &HashSet<JobId>, snapshot: &QueueSnapshot) -> Vec<JobId> {
+    if checked.is_empty() {
+        return Vec::new();
+    }
+    let mut positions = HashMap::new();
+    let mut jobs = Vec::new();
+    for job in &snapshot.jobs {
+        let next = positions.len();
+        let position = *positions.entry(ProjectKey::of(job)).or_insert(next);
+        if checked.contains(&job.id) {
+            jobs.push((position, job));
+        }
+    }
+    jobs.sort_by_key(|&(position, job)| (position, job.created_at.is_none(), job.created_at));
+    jobs.into_iter().map(|(_, job)| job.id).collect()
 }
 
 fn phase_name(phase: JobPhase) -> &'static str {
@@ -176,6 +293,35 @@ fn transfer_progress(downloaded: u64, total: Option<u64>) -> (Option<f32>, Strin
     )
 }
 
+fn progress_track(fill: Option<f32>, p: Palette) -> Div {
+    div()
+        .w_full()
+        .h(px(12.))
+        .rounded_full()
+        .overflow_hidden()
+        .border_1()
+        .border_color(p.border)
+        .bg(p.canvas)
+        .when_some(fill, |track, ratio| {
+            track.child(div().w(relative(ratio)).h_full().bg(p.accent))
+        })
+}
+
+fn numeric_column(width: f32, text: String, p: Palette) -> Div {
+    static TABULAR: LazyLock<FontFeatures> =
+        LazyLock::new(|| FontFeatures(Arc::new(vec![("tnum".into(), 1)])));
+    let mut column = note(text, p)
+        .w(px(width))
+        .flex_shrink_0()
+        .text_ellipsis()
+        .text_align(TextAlign::Right);
+    column
+        .text_style()
+        .get_or_insert_with(Default::default)
+        .font_features = Some(TABULAR.clone());
+    column
+}
+
 fn row() -> Div {
     div().flex().items_center().flex_wrap().gap_2()
 }
@@ -220,54 +366,17 @@ impl App {
     ) -> AnyElement {
         let p = self.palette();
         let snapshot = self.snapshot.clone();
-        let mut counts = [0; 3];
-        let mut projects = Vec::<Project<'_>>::new();
-        let mut positions = HashMap::new();
-        for job in &snapshot.jobs {
-            let filter = Filter::of(job);
-            counts[filter as usize] += 1;
-            if self
-                .queue
-                .project
-                .as_ref()
-                .is_some_and(|key| !key.matches(job))
-            {
-                continue;
-            }
-            let key = ProjectKey::of(job);
-            let index = *positions.entry(key.clone()).or_insert_with(|| {
-                projects.push(Project {
-                    key,
-                    count: 0,
-                    latest: None,
-                    jobs: Vec::new(),
-                });
-                projects.len() - 1
-            });
-            let project = &mut projects[index];
-            project.count += 1;
-            if filter == self.queue.filter
-                && self.queue.kind.is_none_or(|kind| {
-                    project_meta(job).and_then(|meta| meta.category) == Some(kind)
-                })
-            {
-                project.latest = project.latest.max(job.created_at);
-                project.jobs.push(job);
-            }
-        }
-        projects.retain(|project| !project.jobs.is_empty());
-        if self.queue.project.is_none() {
-            projects.sort_by(|a, b| match (a.latest, b.latest) {
-                (Some(x), Some(y)) if self.queue.oldest_first => x.cmp(&y),
-                (Some(x), Some(y)) => y.cmp(&x),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => match (&a.key, &b.key) {
-                    (ProjectKey::Legacy(a), ProjectKey::Legacy(b)) => a.0.cmp(&b.0),
-                    _ => a.key.label().cmp(&b.key.label()),
-                },
-            });
-        }
+        let counts = queue_counts(&snapshot);
+        let live: HashSet<_> = snapshot.jobs.iter().map(|job| job.id).collect();
+        self.queue.checked.retain(|id| live.contains(id));
+        self.queue.samples.retain(|id, _| live.contains(id));
+        self.sample_downloads(&snapshot, cx);
+        let groups = group_jobs(
+            &snapshot.jobs,
+            self.queue.filter,
+            self.queue.kind,
+            self.queue.oldest_first,
+        );
 
         let tabs = row().children(
             [
@@ -285,8 +394,6 @@ impl App {
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.queue.filter = filter;
-                    this.queue.project = None;
-                    this.queue.directories = None;
                     cx.notify();
                 }))
             }),
@@ -304,54 +411,31 @@ impl App {
                     button(id, label, p, self.queue.kind == kind).on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.queue.kind = kind;
-                            this.queue.directories = None;
                             cx.notify();
                         },
                     ))
                 }),
             )
-            .when(self.queue.project.is_none(), |row| {
-                row.child(
-                    button(
-                        "queue-order",
-                        if self.queue.oldest_first {
-                            "最早添加在前"
-                        } else {
-                            "最新添加在前"
-                        },
-                        p,
-                        false,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.queue.oldest_first = !this.queue.oldest_first;
-                        cx.notify();
-                    })),
-                )
-            });
-
-        let mut content = div().flex().flex_col().gap_3();
-        if let Some(key) = &self.queue.project {
-            content = content.child(row().child(
-                button("queue-back", "返回项目", p, false).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.queue.project = None;
-                        cx.notify();
+            .child(
+                button(
+                    "queue-order",
+                    if self.queue.oldest_first {
+                        "最早添加在前"
+                    } else {
+                        "最新添加在前"
                     },
-                )),
-            ));
-            if let Some(project) = projects.iter_mut().find(|project| project.key == *key) {
-                let title = project_meta(project.jobs[0])
-                    .map_or_else(|| job_title(project.jobs[0]), |meta| meta.title.clone());
-                content = content.child(div().text_lg().child(title));
-                project
-                    .jobs
-                    .sort_by_key(|job| project_meta(job).map(|meta| meta.ordinal));
-                content =
-                    content.children(project.jobs.iter().map(|job| self.queue_job(job, p, cx)));
-            } else {
-                content = content.child(note("该项目在当前筛选下没有任务。", p));
-            }
-        } else if projects.is_empty() {
+                    p,
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.queue.oldest_first = !this.queue.oldest_first;
+                    cx.notify();
+                })),
+            );
+
+        let toolbar = self.queue_toolbar(cx);
+        let mut content = div().flex().flex_col().gap_2().min_w(px(608.));
+        if groups.is_empty() {
             content = content.child(note(
                 if self.ready {
                     "没有符合条件的任务。"
@@ -361,13 +445,11 @@ impl App {
                 p,
             ));
         } else {
-            for project in projects {
-                content = if project.count == 1 {
-                    content.child(self.queue_job(project.jobs[0], p, cx))
-                } else {
-                    content.child(self.queue_project(&project, p, cx))
-                };
-            }
+            content = content.children(
+                groups
+                    .into_iter()
+                    .map(|group| self.queue_group(group, p, cx)),
+            );
         }
 
         div()
@@ -379,6 +461,7 @@ impl App {
             .child(heading("下载", p))
             .child(tabs)
             .child(filters)
+            .child(toolbar)
             .when_some(self.queue.removal.as_ref(), |view, (summary, error)| {
                 view.child(
                     card(p)
@@ -401,166 +484,246 @@ impl App {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .overflow_x_scroll()
                     .child(content),
+            )
+            .child(
+                div()
+                    .h(px(28.))
+                    .flex_shrink_0()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .child(
+                        note(
+                            if self.output.as_os_str().is_empty() {
+                                "未设置目录".into()
+                            } else {
+                                self.output.display().to_string()
+                            },
+                            p,
+                        )
+                        .line_clamp(1)
+                        .text_ellipsis(),
+                    ),
             )
             .into_any_element()
     }
 
-    fn queue_project(
-        &mut self,
-        project: &Project<'_>,
-        p: Palette,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
-        let first = project.jobs[0];
-        let meta = project_meta(first);
-        let title = meta.map_or_else(|| job_title(first), |meta| meta.title.clone());
-        let cover = meta
-            .and_then(|meta| meta.cover.as_deref())
-            .and_then(|url| self.cover(url));
-        let directories = project
-            .jobs
-            .iter()
-            .filter_map(|job| {
-                job.output
-                    .as_deref()
-                    .or_else(|| job.plan.as_ref().map(|plan| plan.destination.as_path()))?
-                    .parent()
-            })
-            .collect::<BTreeSet<_>>();
-        let can_use = self.queue_operations_available();
-        let enter = project.key.clone();
-        let remove = project.key.clone();
-        let remove_title = title.clone();
-        let mut controls = row().child(button("enter", "进入项目", p, false).on_click(
-            cx.listener(move |this, _, _, cx| {
-                this.queue.project = Some(enter.clone());
-                this.queue.directories = None;
-                cx.notify();
-            }),
-        ));
-        match directories.len() {
-            0 => {}
-            1 => {
-                let path = directories.first().unwrap().to_path_buf();
-                controls = controls.child(action(
-                    "folders",
-                    "打开文件夹",
-                    p,
-                    can_use,
-                    cx,
-                    move |this, _, cx| {
-                        this.request(
-                            Operation::Reveal {
-                                path: path.clone(),
-                                select: false,
-                            },
-                            cx,
-                        );
-                    },
-                ));
+    fn sample_downloads(&mut self, snapshot: &QueueSnapshot, cx: &mut Context<Self>) {
+        let now = Instant::now();
+        let mut downloading = false;
+        for job in &snapshot.jobs {
+            if job.phase != JobPhase::Downloading {
+                self.queue.samples.remove(&job.id);
+                continue;
             }
-            _ => {
-                let key = project.key.clone();
-                controls = controls.child(action(
-                    "folders",
-                    "打开文件夹",
-                    p,
-                    can_use,
-                    cx,
-                    move |this, _, cx| {
-                        this.queue.directories =
-                            (this.queue.directories.as_ref() != Some(&key)).then(|| key.clone());
-                        cx.notify();
-                    },
-                ));
+            downloading = true;
+            let samples = self.queue.samples.entry(job.id).or_default();
+            samples.retain(|Sample((time, _))| now.duration_since(*time) <= SPEED_WINDOW);
+            if samples
+                .last()
+                .is_some_and(|Sample((_, previous))| job.downloaded < *previous)
+            {
+                samples.clear();
+            }
+            if samples
+                .last()
+                .is_none_or(|Sample((time, _))| now.duration_since(*time) >= SAMPLE_INTERVAL)
+            {
+                samples.push(Sample((now, job.downloaded)));
             }
         }
-        controls = controls.child(action(
-            "delete-project",
-            "删除项目",
-            p,
-            can_use,
-            cx,
-            move |this, window, cx| {
-                this.confirm_queue_delete(
-                    DeleteTarget::Project(remove.clone()),
-                    remove_title.clone(),
-                    window,
-                    cx,
-                );
-            },
-        ));
+        if downloading && self.queue.speed_refresh.is_none() {
+            self.queue.speed_refresh = Some(cx.spawn(async move |app, cx| {
+                cx.background_executor().timer(SAMPLE_INTERVAL).await;
+                let _ = app.update(cx, |app, cx| {
+                    app.queue.speed_refresh = None;
+                    if app.page == Page::Downloads {
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+    }
 
-        card(p)
-            .id(SharedString::from(project.key.label()))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .w(px(112.))
-                            .h(px(63.))
-                            .flex_shrink_0()
-                            .rounded_md()
-                            .overflow_hidden()
-                            .bg(p.tint)
-                            .when_some(cover, |view, image| {
-                                view.child(img(image).size_full().object_fit(ObjectFit::Cover))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w_0()
-                            .gap_1()
-                            .child(div().text_ellipsis().child(title))
-                            .child(note(format!("{} 项", project.jobs.len()), p))
-                            .when(project.latest.is_none(), |view| {
-                                view.child(note("旧记录：添加时间未知", p))
-                            })
-                            .when(
-                                project.jobs.iter().any(|j| {
-                                    matches!(j.phase, JobPhase::Paused | JobPhase::Cancelled)
-                                }),
-                                |view| view.child(note("含已暂停任务", p)),
-                            ),
-                    ),
+    fn queue_toolbar(&self, cx: &Context<Self>) -> Div {
+        let selected = !effective_checked(&self.queue.checked, &self.snapshot).is_empty();
+        row()
+            .children(
+                [
+                    ("queue-start", "开始", JobAction::Resume),
+                    ("queue-pause", "暂停", JobAction::Pause),
+                    ("queue-cancel", "取消", JobAction::Cancel),
+                ]
+                .into_iter()
+                .map(|(id, label, action)| {
+                    Button::new(id)
+                        .label(label)
+                        .disabled(!selected || !self.ready || self.closing)
+                        .on_click(cx.listener(move |app, _, _, cx| {
+                            for id in effective_checked(&app.queue.checked, &app.snapshot) {
+                                app.control(id, action, cx);
+                            }
+                        }))
+                }),
             )
-            .child(controls)
-            .when(
-                directories.len() > 1 && self.queue.directories.as_ref() == Some(&project.key),
-                |view| {
-                    view.child(div().flex().flex_col().gap_2().children(
-                        directories.into_iter().enumerate().map(|(index, path)| {
-                            let path = path.to_path_buf();
-                            div().min_w_0().id(index).child(action(
-                                "reveal-directory",
-                                path.display().to_string(),
-                                p,
-                                can_use,
+            .child(
+                Button::new("queue-delete")
+                    .label("删除")
+                    .disabled(!selected || !self.queue_operations_available())
+                    .on_click(cx.listener(|app, _, window, cx| {
+                        let ids = effective_checked(&app.queue.checked, &app.snapshot);
+                        if !ids.is_empty() && app.queue_operations_available() {
+                            app.confirm_queue_delete(
+                                DeleteTarget::Jobs(ids),
+                                "所选任务".into(),
+                                window,
                                 cx,
-                                move |this, _, cx| {
-                                    this.queue.directories = None;
-                                    this.request(
-                                        Operation::Reveal {
-                                            path: path.clone(),
-                                            select: false,
-                                        },
-                                        cx,
-                                    );
-                                },
-                            ))
-                        }),
-                    ))
-                },
+                            );
+                        }
+                    })),
             )
     }
 
-    fn queue_job(&self, job: &JobSnapshot, p: Palette, cx: &Context<Self>) -> Stateful<Div> {
+    fn queue_group(&self, group: Group<'_>, p: Palette, cx: &Context<Self>) -> Stateful<Div> {
+        let expanded = self
+            .prefs
+            .expanded
+            .get(&group.key)
+            .copied()
+            .unwrap_or(!self.prefs.list_collapsed);
+        let progress = group_progress(&group);
+        let throughput = group
+            .jobs
+            .iter()
+            .filter_map(|job| {
+                let samples = self.queue.samples.get(&job.id)?;
+                speed(&[samples.first()?.0, samples.last()?.0])
+            })
+            .reduce(|sum, speed| sum + speed);
+        let (state, state_color) = if group
+            .jobs
+            .iter()
+            .any(|job| job.phase == JobPhase::Downloading)
+        {
+            ("下载中", p.accent)
+        } else if self.queue.filter == Filter::Failed {
+            ("失败", p.danger)
+        } else if progress.done_eps == progress.total_eps {
+            ("已完成", p.muted)
+        } else {
+            ("排队中", p.muted)
+        };
+        let ids: Vec<_> = group.jobs.iter().map(|job| job.id).collect();
+        let checked = ids.iter().all(|id| self.queue.checked.contains(id));
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .min_h(px(48.))
+            .bg(p.surface)
+            .rounded_md()
+            .child(
+                Checkbox::new("check-group")
+                    .checked(checked)
+                    .on_click(cx.listener(move |app, checked: &bool, _, cx| {
+                        if *checked {
+                            app.queue.checked.extend(ids.iter().copied());
+                        } else {
+                            for id in &ids {
+                                app.queue.checked.remove(id);
+                            }
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                button("expand", if expanded { "˅" } else { "›" }, p, false)
+                    .px_0()
+                    .w(px(24.))
+                    .min_h(px(24.))
+                    .flex_shrink_0()
+                    .on_click(cx.listener({
+                        let key = group.key.clone();
+                        move |app, _, _, cx| {
+                            app.prefs.expanded.insert(key.clone(), !expanded);
+                            app.persist(cx);
+                        }
+                    })),
+            )
+            .when_some(group.kind, |header, kind| {
+                header.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(p.muted)
+                        .flex_shrink_0()
+                        .child(match kind {
+                            SearchCategory::Video => "视频",
+                            SearchCategory::Bangumi => "番剧",
+                            SearchCategory::Film => "影视",
+                            SearchCategory::All => "全部",
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_ellipsis()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(group.title),
+            )
+            .child(numeric_column(
+                56.,
+                format!("{} / {}", progress.done_eps, progress.total_eps),
+                p,
+            ))
+            .child(numeric_column(
+                144.,
+                format!(
+                    "{} / {}",
+                    bytes(progress.bytes_done),
+                    progress.bytes_total.map_or_else(|| "—".into(), bytes)
+                ),
+                p,
+            ))
+            .child(numeric_column(
+                80.,
+                throughput.map_or_else(|| "—".into(), |rate| format!("{}/s", bytes(rate as u64))),
+                p,
+            ))
+            .child(progress_track(progress.fill, p).w(px(64.)).flex_shrink_0())
+            .child(
+                note(state, p)
+                    .text_color(state_color)
+                    .w(px(48.))
+                    .flex_shrink_0(),
+            );
+        div()
+            .id(SharedString::from(group.key))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(header)
+            .when(expanded, |view| {
+                view.children(
+                    group
+                        .jobs
+                        .into_iter()
+                        .map(|job| self.queue_job(job, progress.total_eps > 1, p, cx)),
+                )
+            })
+    }
+
+    fn queue_job(
+        &self,
+        job: &JobSnapshot,
+        show_transfer: bool,
+        p: Palette,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
         let id = job.id;
         let can_control = self.ready && !self.closing && !self.controls.contains(&id);
         let can_use = can_control && self.queue_operations_available();
@@ -693,10 +856,27 @@ impl App {
 
         card(p)
             .id(SharedString::from(job.id.to_string()))
+            .ml_4()
             .child(
                 row()
                     .justify_between()
-                    .child(div().min_w_0().child(title))
+                    .child(
+                        row()
+                            .min_w_0()
+                            .child(
+                                Checkbox::new("check-job")
+                                    .checked(self.queue.checked.contains(&id))
+                                    .on_click(cx.listener(move |app, checked: &bool, _, cx| {
+                                        if *checked {
+                                            app.queue.checked.insert(id);
+                                        } else {
+                                            app.queue.checked.remove(&id);
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().min_w_0().child(title)),
+                    )
                     .child(
                         div()
                             .text_sm()
@@ -727,22 +907,9 @@ impl App {
                     p,
                 ))
             })
-            .when(job.phase != JobPhase::Completed, |view| {
+            .when(show_transfer && job.phase != JobPhase::Completed, |view| {
                 let (ratio, label) = transfer_progress(job.downloaded, job.total);
-                view.child(
-                    div()
-                        .w_full()
-                        .h(px(12.))
-                        .rounded_full()
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(p.border)
-                        .bg(p.canvas)
-                        .when_some(ratio, |track, ratio| {
-                            track.child(div().w(relative(ratio)).h_full().bg(p.accent))
-                        }),
-                )
-                .child(note(label, p))
+                view.child(progress_track(ratio, p)).child(note(label, p))
             })
             .when_some(error, |view, error| {
                 view.child(
@@ -828,14 +995,7 @@ impl App {
                 .flex_col()
                 .gap_3()
                 .child(title.clone())
-                .child(note(
-                    if matches!(&target, DeleteTarget::Project(_)) {
-                        format!("共 {count} 条记录，包含此项目的所有状态。")
-                    } else {
-                        format!("共 {count} 条记录。")
-                    },
-                    p,
-                ))
+                .child(note(format!("共 {count} 条记录。"), p))
                 .child(
                     row().children(
                         [
@@ -968,6 +1128,8 @@ impl App {
                 });
                 for id in report.removed {
                     self.queue.error_details.remove(&id);
+                    self.queue.checked.remove(&id);
+                    self.queue.samples.remove(&id);
                 }
                 self.queue.removal = Some((summary, error));
             }
@@ -1063,6 +1225,223 @@ fn render_media_info(info: &OutputInfo, p: Palette, window: &Window) -> impl Int
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bili_core::{
+        Aid, Cid, DownloadContext, EpisodeId, MergePolicy, PartRef, RepresentationKey, SeasonId,
+        StreamPlan, StreamTopology,
+    };
+
+    fn test_job(
+        id: u32,
+        created_at: Option<u64>,
+        phase: JobPhase,
+        source: Option<(ContentRef, SearchCategory)>,
+    ) -> JobSnapshot {
+        let plan = source.map(|(reference, category)| {
+            let part = PartRef {
+                content: reference.clone(),
+                aid: Aid::new(1).unwrap(),
+                cid: Cid::new(1).unwrap(),
+                episode: None,
+            };
+            Arc::new(StreamPlan {
+                schema_version: 1,
+                fingerprint: String::new(),
+                part: part.clone(),
+                title: format!("episode-{id}"),
+                video: RepresentationKey {
+                    part,
+                    id: 1,
+                    quality: 1,
+                    codec: "avc".into(),
+                    width: None,
+                    height: None,
+                    fps: None,
+                    dynamic_range: None,
+                    color: None,
+                    bandwidth: 0,
+                    audio: false,
+                    sample_rate: None,
+                    channels: None,
+                    language: None,
+                },
+                audio: None,
+                topology: StreamTopology::Dash,
+                segments: Vec::new(),
+                destination: "output.mp4".into(),
+                merge: MergePolicy::Automatic,
+                sidecars: Default::default(),
+                keep_temp: false,
+                catalog_revision: 1,
+                context: Some(DownloadContext {
+                    project: Some(SourceProject {
+                        reference,
+                        title: format!("project-{id}"),
+                        category: Some(category),
+                        cover: None,
+                        ordinal: id,
+                    }),
+                    download_threads: Some(4),
+                    ..Default::default()
+                }),
+            })
+        });
+        JobSnapshot {
+            id: format!("00000000-0000-0000-0000-{id:012}").parse().unwrap(),
+            revision: 1,
+            plan,
+            phase,
+            downloaded: 0,
+            total: None,
+            output: None,
+            skipped: false,
+            error: None,
+            components: Vec::new(),
+            created_at,
+        }
+    }
+
+    #[test]
+    fn persisted_keys_distinguish_source_kinds_and_legacy_jobs() {
+        let legacy = test_job(1, None, JobPhase::Queued, None);
+        assert_eq!(group_key(&legacy), format!("legacy-{}", legacy.id));
+        for (reference, key) in [
+            (ContentRef::Video(Aid::new(1).unwrap()), "av1"),
+            (ContentRef::Bangumi(SeasonId::new(1).unwrap()), "ss1"),
+            (ContentRef::Episode(EpisodeId::new(1).unwrap()), "ep1"),
+        ] {
+            let job = test_job(
+                1,
+                None,
+                JobPhase::Queued,
+                Some((reference, SearchCategory::Video)),
+            );
+            assert_eq!(group_key(&job), key);
+        }
+    }
+
+    #[test]
+    fn grouping_filters_then_sorts_jobs_without_reordering_groups() {
+        let video = Some((
+            ContentRef::Video(Aid::new(1).unwrap()),
+            SearchCategory::Video,
+        ));
+        let series = Some((
+            ContentRef::Bangumi(SeasonId::new(1).unwrap()),
+            SearchCategory::Bangumi,
+        ));
+        let jobs = [
+            test_job(1, Some(30), JobPhase::Downloading, video.clone()),
+            test_job(2, Some(100), JobPhase::Queued, series),
+            test_job(3, Some(10), JobPhase::Queued, video.clone()),
+            test_job(4, None, JobPhase::Queued, None),
+            test_job(5, Some(5), JobPhase::Failed, video.clone()),
+            test_job(6, None, JobPhase::Queued, video),
+        ]
+        .map(Arc::new);
+        for (oldest_first, order) in [(false, [0, 2, 5]), (true, [2, 0, 5])] {
+            let groups = group_jobs(&jobs, Filter::Active, None, oldest_first);
+            assert_eq!(
+                groups
+                    .iter()
+                    .map(|group| group.key.as_str())
+                    .collect::<Vec<_>>(),
+                ["av1", "ss1", &group_key(&jobs[3])]
+            );
+            assert_eq!(groups[0].title, "project-1");
+            assert_eq!(groups[0].kind, Some(SearchCategory::Video));
+            assert_eq!(groups[2].title, job_title(&jobs[3]));
+            assert_eq!(
+                groups[0].jobs.iter().map(|job| job.id).collect::<Vec<_>>(),
+                order.map(|index| jobs[index].id)
+            );
+        }
+        let groups = group_jobs(&jobs, Filter::Failed, Some(SearchCategory::Video), false);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].jobs[0].id, jobs[4].id);
+        assert!(group_jobs(&jobs, Filter::Failed, Some(SearchCategory::Bangumi), false).is_empty());
+    }
+
+    #[test]
+    fn group_progress_requires_positive_totals_and_an_in_range_sum() {
+        let mut done = test_job(1, None, JobPhase::Completed, None);
+        done.downloaded = 100;
+        done.total = Some(100);
+        for (downloaded, total, bytes_total, fill) in [
+            (50, Some(100), Some(200), Some(0.75)),
+            (50, None, None, None),
+            (0, Some(0), Some(100), None),
+            (101, Some(100), Some(200), None),
+        ] {
+            let mut active = test_job(2, None, JobPhase::Downloading, None);
+            active.downloaded = downloaded;
+            active.total = total;
+            let group = Group {
+                key: "av1".into(),
+                title: "project".into(),
+                kind: None,
+                jobs: vec![&done, &active],
+            };
+            assert_eq!(
+                group_progress(&group),
+                GroupProgress {
+                    done_eps: 1,
+                    total_eps: 2,
+                    bytes_done: 100 + downloaded,
+                    bytes_total,
+                    fill,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn speed_uses_only_recent_distinct_timestamps() {
+        let start = Instant::now();
+        let end = start + Duration::from_secs(3);
+        let boundary = end - SPEED_WINDOW;
+        for (samples, expected) in [
+            (&[][..], None),
+            (&[(end, 600)][..], None),
+            (&[(end, 400), (end, 600)][..], None),
+            (&[(start, 100), (end, 600)][..], None),
+            (&[(start, 100), (boundary, 400), (end, 600)][..], Some(100.)),
+            (&[(boundary, 600), (end, 600)][..], Some(0.)),
+            (&[(boundary, 600), (end, 400)][..], None),
+        ] {
+            assert_eq!(speed(samples), expected);
+        }
+    }
+
+    #[test]
+    fn checked_jobs_keep_group_order_then_admission_order_across_filters() {
+        let video = Some((
+            ContentRef::Video(Aid::new(1).unwrap()),
+            SearchCategory::Video,
+        ));
+        let jobs = [
+            test_job(1, Some(5), JobPhase::Completed, video.clone()),
+            test_job(2, Some(1), JobPhase::Queued, None),
+            test_job(3, Some(20), JobPhase::Downloading, video.clone()),
+            test_job(4, Some(10), JobPhase::Failed, video.clone()),
+            test_job(5, None, JobPhase::Paused, video),
+        ]
+        .map(Arc::new);
+        let selected = [jobs[1].id, jobs[2].id, jobs[3].id, jobs[4].id];
+        let removed = test_job(6, Some(0), JobPhase::Cancelled, None).id;
+        let checked = selected.into_iter().chain([removed]).collect();
+        let snapshot = QueueSnapshot {
+            jobs: jobs.into(),
+            ..Default::default()
+        };
+        let effective = effective_checked(&checked, &snapshot);
+        assert_eq!(
+            effective,
+            [selected[2], selected[1], selected[3], selected[0]]
+        );
+        let target = DeleteTarget::Jobs(effective);
+        assert!(!target.matches(&snapshot.jobs[0]));
+        assert!(snapshot.jobs[1..].iter().all(|job| target.matches(job)));
+    }
 
     #[test]
     fn progress_with_no_positive_total_shows_bytes_and_no_fill() {
