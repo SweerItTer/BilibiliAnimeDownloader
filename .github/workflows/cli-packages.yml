@@ -95,7 +95,7 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     needs: [scope, media-fixtures]
-    if: ${{ always() && needs.scope.result == 'success' && ((needs.scope.outputs.run_cli == 'true' && needs.media-fixtures.result == 'success') || needs.scope.outputs.scope == 'gui') }}
+    if: ${{ always() && needs.scope.result == 'success' && needs.scope.outputs.run_cli == 'true' && needs.media-fixtures.result == 'success' }}
     permissions:
       contents: read
       packages: read
@@ -231,37 +231,18 @@ jobs:
       - name: Check CLI Rust formatting
         if: needs.scope.outputs.scope == 'cli'
         run: cargo fmt -p core-cli -p core-bootstrap -- --check
-      - name: Check GUI Rust formatting
-        if: needs.scope.outputs.scope == 'gui'
-        run: cargo fmt -p gui -- --check
       - name: Check locked workspace
         if: needs.scope.outputs.scope == 'full'
         run: cargo check --workspace --all-targets --locked --target ${{ matrix.target }}
       - name: Check locked CLI package
         if: needs.scope.outputs.scope == 'cli'
         run: cargo check -p core-cli -p bili_core -p core-bootstrap --all-targets --locked --target ${{ matrix.target }}
-      - name: Check locked GUI package
-        if: needs.scope.outputs.scope == 'gui'
-        run: cargo check -p gui --all-targets --locked --target ${{ matrix.target }}
       - name: Lint locked workspace
         if: needs.scope.outputs.scope == 'full'
         run: cargo clippy --workspace --all-targets --locked --target ${{ matrix.target }} -- -D warnings
       - name: Lint locked CLI package
         if: needs.scope.outputs.scope == 'cli'
         run: cargo clippy -p core-cli -p bili_core -p core-bootstrap --all-targets --locked --target ${{ matrix.target }} -- -D warnings
-      - name: Lint locked GUI package
-        if: needs.scope.outputs.scope == 'gui'
-        run: cargo clippy -p gui --all-targets --locked --target ${{ matrix.target }} -- -D warnings
-      # Use release codegen on Windows to keep the SDK import library within the MSVC object limit.
-      - name: Run locked workspace tests with required media corpus
-        if: needs.scope.outputs.scope == 'full'
-        run: cargo test --workspace --all-targets --locked --target ${{ matrix.target }} ${{ runner.os == 'Windows' && '--release' || '' }}
-      - name: Run locked CLI package tests
-        if: needs.scope.outputs.scope == 'cli'
-        run: cargo test -p core-cli -p bili_core -p core-bootstrap --all-targets --locked --target ${{ matrix.target }} ${{ runner.os == 'Windows' && '--release' || '' }}
-      - name: Run locked GUI package tests
-        if: needs.scope.outputs.scope == 'gui'
-        run: cargo test -p gui --all-targets --locked --target ${{ matrix.target }} ${{ runner.os == 'Windows' && '--release' || '' }}
       - name: Verify packaging policies
         if: needs.scope.outputs.run_cli == 'true'
         run: python -m unittest discover -s scripts -p "test_*.py"
@@ -310,23 +291,226 @@ jobs:
           path: target/native-replacement/${{ matrix.target }}
           if-no-files-found: error
           retention-days: 30
+
+  # Tests and the GUI build do not depend on the CLI/SDK products, so they run on their own
+  # runners in parallel with `build` instead of extending its serial chain.
+  test:
+    name: Test ${{ matrix.target }}
+    needs: [scope, media-fixtures]
+    if: ${{ always() && needs.scope.result == 'success' && ((needs.scope.outputs.run_cli == 'true' && needs.media-fixtures.result == 'success') || needs.scope.outputs.scope == 'gui') }}
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            gui_artifact: gui-internal-x86_64-unknown-linux-gnu
+            cache_identity: ci-linux-d0a49ac4973ad80ba287c4043585fe09a418c9605ecaa6c12ce5f7a71e31f62e
+            container_image: ghcr.io/sweeritter/bilibilianimedownloader/ci-linux@sha256:d0a49ac4973ad80ba287c4043585fe09a418c9605ecaa6c12ce5f7a71e31f62e
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            gui_artifact: windows-gui
+            cache_identity: windows-2022-vs2022
+            container_image: ''
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container_image != '' && fromJSON(format('{{"image":"{0}","credentials":{{"username":"{1}","password":"{2}"}}}}', matrix.container_image, github.actor, github.token)) || '' }}
+    defaults:
+      run:
+        shell: ${{ matrix.os == 'ubuntu-22.04' && 'bash' || 'pwsh' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        if: needs.scope.outputs.run_cli == 'true'
+        with:
+          name: media-fixtures
+          path: target/media-fixtures
+      - name: Verify image toolchains match the checkout
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text())["toolchain"]["channel"])')"
+          test "$(rustup run "$channel" rustc --version | awk '{print $2}')" = "$channel"
+          rustup run "$channel" cargo fmt --version
+          rustup run "$channel" cargo clippy --version
+          test -e /usr/local/bin/python || ln -s /usr/local/bin/python3 /usr/local/bin/python
+      - name: Install native GPUI link dependencies
+        if: runner.os == 'Linux' && needs.scope.outputs.scope != 'cli'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libxkbcommon-x11-dev
+      - name: Set up Windows native build tools
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/windows-native
+      - name: Cache pinned native source and libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/native/${{ matrix.target }}
+            target/native/sources
+          key: native-${{ runner.os }}-${{ matrix.target }}-${{ matrix.cache_identity }}-${{ hashFiles('scripts/native-lock.json', 'scripts/build_ffmpeg.py') }}
+      - name: Cache Cargo build products (Linux)
+        if: runner.os == 'Linux'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/${{ matrix.target }}"
+          cache-directories: |
+            target/debug
+            target/release
+            target/sdk-build/${{ matrix.target }}/rlib
+            target/sdk-build/${{ matrix.target }}/sourceconsumer/rlib
+          prefix-key: v2-rust-test
+          shared-key: rust-test-${{ matrix.target }}-${{ matrix.cache_identity }}-${{ hashFiles('scripts/native-lock.json', 'scripts/build_ffmpeg.py', 'bili_core/build.rs', 'scripts/verify_core_linkage.py', 'scripts/sdk_consumer/Cargo.toml') }}
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VCToolsVersion WindowsSDKVersion"
+          # Pull-request caches are scoped to that PR's merge ref, not to main or release tags.
+          cache-on-failure: ${{ github.event_name == 'pull_request' }}
+          save-if: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch) }}
+      - name: Cache Cargo registry sources (Windows)
+        if: runner.os == 'Windows'
+        uses: Swatinem/rust-cache@v2
+        with:
+          # The Windows runner spent 28 minutes extracting compiled dependency caches.
+          prefix-key: v1-rust-registry-only
+          cache-targets: false
+          cache-bin: false
+          cache-on-failure: ${{ github.event_name == 'pull_request' }}
+          save-if: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch) }}
+      # Use release codegen on Windows to keep the SDK import library within the MSVC object limit.
+      - name: Run locked workspace tests with required media corpus
+        if: needs.scope.outputs.scope == 'full'
+        run: cargo test --workspace --all-targets --locked --target ${{ matrix.target }} ${{ runner.os == 'Windows' && '--release' || '' }}
+      - name: Run locked CLI package tests
+        if: needs.scope.outputs.scope == 'cli'
+        run: cargo test -p core-cli -p bili_core -p core-bootstrap --all-targets --locked --target ${{ matrix.target }} ${{ runner.os == 'Windows' && '--release' || '' }}
+      - name: Run locked GUI package tests
+        if: needs.scope.outputs.scope == 'gui'
+        run: cargo test -p gui --all-targets --locked --target ${{ matrix.target }} ${{ runner.os == 'Windows' && '--release' || '' }}
+
+  gui:
+    name: Build ${{ matrix.target }} GUI
+    needs: [scope]
+    if: ${{ always() && needs.scope.result == 'success' && needs.scope.outputs.run_gui == 'true' }}
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            gui_artifact: gui-internal-x86_64-unknown-linux-gnu
+            cache_identity: ci-linux-d0a49ac4973ad80ba287c4043585fe09a418c9605ecaa6c12ce5f7a71e31f62e
+            container_image: ghcr.io/sweeritter/bilibilianimedownloader/ci-linux@sha256:d0a49ac4973ad80ba287c4043585fe09a418c9605ecaa6c12ce5f7a71e31f62e
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            gui_artifact: windows-gui
+            cache_identity: windows-2022-vs2022
+            container_image: ''
+    runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container_image != '' && fromJSON(format('{{"image":"{0}","credentials":{{"username":"{1}","password":"{2}"}}}}', matrix.container_image, github.actor, github.token)) || '' }}
+    defaults:
+      run:
+        shell: ${{ matrix.os == 'ubuntu-22.04' && 'bash' || 'pwsh' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify image toolchains match the checkout
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(python3 -c 'import pathlib, tomllib; print(tomllib.loads(pathlib.Path("rust-toolchain.toml").read_text())["toolchain"]["channel"])')"
+          test "$(rustup run "$channel" rustc --version | awk '{print $2}')" = "$channel"
+          rustup run "$channel" cargo fmt --version
+          rustup run "$channel" cargo clippy --version
+          test -e /usr/local/bin/python || ln -s /usr/local/bin/python3 /usr/local/bin/python
+      - name: Install native GPUI link dependencies
+        if: runner.os == 'Linux' && needs.scope.outputs.run_gui == 'true'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libxkbcommon-x11-dev
+      - name: Set up Windows native build tools
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/windows-native
+      - name: Cache pinned native source and libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            target/native/${{ matrix.target }}
+            target/native/sources
+          key: native-${{ runner.os }}-${{ matrix.target }}-${{ matrix.cache_identity }}-${{ hashFiles('scripts/native-lock.json', 'scripts/build_ffmpeg.py') }}
+      - name: Cache Cargo build products (Linux)
+        if: runner.os == 'Linux'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target/${{ matrix.target }}"
+          cache-directories: |
+            target/debug
+            target/release
+            target/sdk-build/${{ matrix.target }}/rlib
+            target/sdk-build/${{ matrix.target }}/sourceconsumer/rlib
+          prefix-key: v2-rust-gui
+          shared-key: rust-gui-${{ matrix.target }}-${{ matrix.cache_identity }}-${{ hashFiles('scripts/native-lock.json', 'scripts/build_ffmpeg.py', 'bili_core/build.rs', 'scripts/verify_core_linkage.py', 'scripts/sdk_consumer/Cargo.toml') }}
+          env-vars: "CARGO CC CFLAGS CXX CMAKE RUST VCToolsVersion WindowsSDKVersion"
+          # Pull-request caches are scoped to that PR's merge ref, not to main or release tags.
+          cache-on-failure: ${{ github.event_name == 'pull_request' }}
+          save-if: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch) }}
+      - name: Cache Cargo registry sources (Windows)
+        if: runner.os == 'Windows'
+        uses: Swatinem/rust-cache@v2
+        with:
+          # The Windows runner spent 28 minutes extracting compiled dependency caches.
+          prefix-key: v1-rust-registry-only
+          cache-targets: false
+          cache-bin: false
+          cache-on-failure: ${{ github.event_name == 'pull_request' }}
+          save-if: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch) }}
+      - name: Build pinned native libraries (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python scripts/build_ffmpeg.py --target "${{ matrix.target }}" --prefix "target/native/${{ matrix.target }}" --source-cache target/native/sources
+      - name: Build pinned native libraries (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & $env:BILI_NATIVE_PYTHON scripts/build_ffmpeg.py --target "${{ matrix.target }}" --prefix "target/native/${{ matrix.target }}" --source-cache target/native/sources
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Set native discovery prefix (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          echo "FFMPEG_DIR=$GITHUB_WORKSPACE/target/native/${{ matrix.target }}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/target/native/${{ matrix.target }}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+      - name: Set native discovery prefix (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:FFMPEG_DIR = Join-Path $env:GITHUB_WORKSPACE "target/native/${{ matrix.target }}"
+          Add-Content -Path $env:GITHUB_ENV -Value "FFMPEG_DIR=$env:FFMPEG_DIR"
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:FFMPEG_DIR "bin")
+      - name: Check GUI Rust formatting
+        run: cargo fmt -p gui -- --check
+      - name: Check locked GUI package
+        run: cargo check -p gui --all-targets --locked --target ${{ matrix.target }}
+      - name: Lint locked GUI package
+        run: cargo clippy -p gui --all-targets --locked --target ${{ matrix.target }} -- -D warnings
       - name: Build GUI
-        if: needs.scope.outputs.run_gui == 'true'
         run: cargo build -p gui --release --locked --target ${{ matrix.target }}
       - name: Build Linux GUI installation bootstrap
-        if: needs.scope.outputs.run_gui == 'true' && runner.os == 'Linux'
+        if: runner.os == 'Linux'
         run: cargo build -p core-bootstrap --bin bili-bootstrap --features packaged,gui --release --locked --target ${{ matrix.target }}
       - name: Build Windows GUI installation bootstrap without a console
-        if: needs.scope.outputs.run_gui == 'true' && runner.os == 'Windows'
+        if: runner.os == 'Windows'
         run: cargo rustc -p core-bootstrap --bin bili-bootstrap --features packaged,gui --release --locked --target ${{ matrix.target }} -- -C target-feature=+crt-static
       - name: Package GUI with update descriptor (Linux)
-        if: ${{ needs.scope.outputs.run_gui == 'true' && runner.os == 'Linux' }}
+        if: runner.os == 'Linux'
         run: python3 scripts/package.py --product gui --target "${{ matrix.target }}" --profile release --native-prefix "target/native/${{ matrix.target }}" --runtime-only
       - name: Package GUI with update descriptor (Windows)
-        if: ${{ needs.scope.outputs.run_gui == 'true' && runner.os == 'Windows' }}
+        if: runner.os == 'Windows'
         run: python scripts/package.py --product gui --target "${{ matrix.target }}" --profile release --native-prefix "target/native/${{ matrix.target }}" --runtime-only
       - name: Upload GUI product download
-        if: needs.scope.outputs.run_gui == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.gui_artifact }}
@@ -408,8 +592,8 @@ jobs:
           retention-days: 30
   gui-smoke:
     name: Inspect ${{ matrix.target }} GUI package
-    needs: [scope, build]
-    if: ${{ needs.scope.outputs.run_gui == 'true' && needs.build.result == 'success' && !cancelled() }}
+    needs: [scope, gui]
+    if: ${{ needs.scope.outputs.run_gui == 'true' && needs.gui.result == 'success' && !cancelled() }}
     strategy:
       fail-fast: false
       matrix:
@@ -465,7 +649,7 @@ jobs:
   ci-result:
     name: CI result
     if: ${{ always() }}
-    needs: [scope, docs, media-fixtures, build, smoke, gui-smoke]
+    needs: [scope, docs, media-fixtures, build, test, gui, smoke, gui-smoke]
     runs-on: ubuntu-latest
     env:
       SCOPE: ${{ needs.scope.outputs.scope }}
@@ -474,6 +658,8 @@ jobs:
       DOCS_RESULT: ${{ needs.docs.result }}
       FIXTURES_RESULT: ${{ needs.media-fixtures.result }}
       BUILD_RESULT: ${{ needs.build.result }}
+      TEST_RESULT: ${{ needs.test.result }}
+      GUI_BUILD_RESULT: ${{ needs.gui.result }}
       SMOKE_RESULT: ${{ needs.smoke.result }}
       GUI_RESULT: ${{ needs.gui-smoke.result }}
     steps:
@@ -490,25 +676,34 @@ jobs:
             full)
               test "$FIXTURES_RESULT" = success
               test "$BUILD_RESULT" = success
+              test "$TEST_RESULT" = success
+              test "$GUI_BUILD_RESULT" = success
               test "$SMOKE_RESULT" = success
               test "$GUI_RESULT" = success
               ;;
             cli)
               test "$FIXTURES_RESULT" = success
               test "$BUILD_RESULT" = success
+              test "$TEST_RESULT" = success
+              test "$GUI_BUILD_RESULT" = skipped
               test "$SMOKE_RESULT" = success
               test "$GUI_RESULT" = skipped
               ;;
             gui)
               test "$FIXTURES_RESULT" = skipped
-              test "$BUILD_RESULT" = success
+              test "$BUILD_RESULT" = skipped
+              test "$TEST_RESULT" = success
+              test "$GUI_BUILD_RESULT" = success
               test "$SMOKE_RESULT" = skipped
               test "$GUI_RESULT" = success
               ;;
             docs)
               test "$FIXTURES_RESULT" = skipped
               test "$BUILD_RESULT" = skipped
+              test "$TEST_RESULT" = skipped
+              test "$GUI_BUILD_RESULT" = skipped
               test "$SMOKE_RESULT" = skipped
+              test "$GUI_RESULT" = skipped
               ;;
             *)
               echo "unknown CI scope: $SCOPE" >&2
