@@ -1280,6 +1280,7 @@ mod tests {
                         cover: None,
                         ordinal: id,
                     }),
+                    download_threads: Some(4),
                     ..Default::default()
                 }),
             })

@@ -6,7 +6,7 @@ mod native;
 mod prefs;
 mod update;
 
-use bili_core::{CoreConfig, CoreError, ErrorCode};
+use bili_core::{CoreConfig, CoreError, ErrorCode, MAX_DOWNLOAD_THREADS};
 use gpui::{
     px, size, AppContext, Application, TitlebarOptions, WindowBounds, WindowDecorations,
     WindowOptions,
@@ -177,7 +177,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let (prefs, config) = match &isolation {
+    let (prefs, mut config) = match &isolation {
         Some(isolation) => (isolation.preferences(), Ok(isolation.configuration())),
         None => {
             let prefs = profile_dir.as_ref().map_or_else(GuiPrefs::load, |root| {
@@ -190,6 +190,10 @@ fn main() {
             (prefs, config)
         }
     };
+    if let Ok(config) = &mut config {
+        // The shared ceiling must allow an explicit job to override its default.
+        config.max_connections = usize::from(MAX_DOWNLOAD_THREADS);
+    }
     let output = config
         .as_ref()
         .map(|c| c.output_dir.clone())

@@ -29,6 +29,14 @@ Source identity, original ordinal, opaque batch/rate and profile are persisted a
 
 Batch rate is aggregate bytes/second across every job/resource in that batch. Reserve debt even on cancellation, and await outstanding shared debt before consuming another response body chunk after resume. Separate batches are independent. Flush/checkpoint acknowledged bytes and join work before pause/shutdown acknowledgement.
 
+The optional per-task download thread count is separate from the job and
+service connection limits. Core accepts 1–128; legacy plans without it
+use one connection. Concurrent ranges share the existing connection and
+rate budgets. Validate exact ranges and a strong representation validator
+before combining bytes, and checkpoint only the contiguous synced prefix.
+An unsupported range capability may use the serial stream; access and
+throttling errors retain their existing handling.
+
 Inspection verifies actual owned media before probing through shared FFmpeg. Removal rechecks inactive IDs, serializes against execution/admission/inspection, verifies completion/component hashes and symlink-safe exact paths, then invokes the OS adapter on owned files only. No recursive user-folder removal. The callback has no business/ownership decisions; no callback means an explicit capability failure. Only confirmed missing paths count as recycled; metadata errors retain the record. Partial moves and persistence failures remain visible, with no permanent-delete fallback. OS Recycle Bin recovery is distinct from an application Undo promise.
 
 Verification accepts a bounded actual voucher, registers it on the fixed service endpoint, sends only CAPTCHA parameters to the shell, then validates the returned proof with the service. A grant is installed into the original profile's memory-only verification cookies and never persisted. No supported voucher means no invented challenge URL. Local expiry/cancellation discards the challenge. This is human verification, not automatic CAPTCHA solving or access bypass.

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### ✨ Features
+
+- Set a default download thread count in Settings and override it for individual downloads in Advanced. Downloads accept 1–128 threads and use parallel connections when the source supports safe byte ranges.
+
 ### 🐞 Fixes
 
 - Fix the Windows minimize, maximize, and close controls doing nothing: the caption buttons were focusable, which made GPUI swallow the non-client press before the platform could act on them, and they had no fallback for clicks that Windows reports as client area.

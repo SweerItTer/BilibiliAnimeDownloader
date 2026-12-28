@@ -5,7 +5,8 @@ use super::{
 use crate::{
     backend::{Operation, Outcome},
     prefs::{
-        sanitize_download_rate, AppearanceMode, BackgroundScope, GuiPrefs, UpdateChannel, THEMES,
+        parse_download_threads, sanitize_download_rate, AppearanceMode, BackgroundScope, GuiPrefs,
+        UpdateChannel, DOWNLOAD_THREADS_ERROR, THEMES,
     },
     update::{self, Status},
 };
@@ -18,7 +19,7 @@ use gpui::{
     PathPromptOptions, RenderImage, SharedString, Window,
 };
 use gpui_component::{
-    input::{Input, InputState},
+    input::{Input, InputEvent, InputState},
     switch::Switch,
 };
 use image::{imageops, RgbaImage};
@@ -55,6 +56,7 @@ enum AccountAction {
 pub(super) struct PreferencesView {
     output: Entity<InputState>,
     rate: Entity<InputState>,
+    threads: Entity<InputState>,
     inputs_initialized: bool,
     scale: Option<f32>,
     section: usize,
@@ -75,9 +77,17 @@ pub(super) struct PreferencesView {
 
 impl PreferencesView {
     pub(super) fn new(window: &mut Window, cx: &mut Context<App>) -> Self {
+        let threads = cx.new(|cx| InputState::new(window, cx).placeholder("1–128"));
+        cx.subscribe_in(&threads, window, |_, _, event, _, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
         Self {
             output: cx.new(|cx| InputState::new(window, cx).placeholder("输入绝对路径")),
             rate: cx.new(|cx| InputState::new(window, cx).placeholder("MiB/s")),
+            threads,
             inputs_initialized: false,
             scale: None,
             section: 0,
@@ -459,6 +469,9 @@ impl App {
             self.settings.rate.update(cx, |input, cx| {
                 input.set_value(self.prefs.default_download_rate_mib.to_string(), window, cx)
             });
+            self.settings.threads.update(cx, |input, cx| {
+                input.set_value(self.prefs.default_download_threads.to_string(), window, cx)
+            });
         }
         let p = self.palette();
         let mut tabs = row();
@@ -822,6 +835,7 @@ impl App {
             .parse::<f64>()
             .ok()
             .filter(|rate| (0. ..=crate::prefs::MAX_DOWNLOAD_RATE_MIB).contains(rate));
+        let threads = parse_download_threads(self.settings.threads.read(cx).value().as_ref());
         card(p)
             .child(heading("下载位置", p))
             .child(note(
@@ -877,6 +891,32 @@ impl App {
                         .text_color(p.danger)
                         .child("请输入 0 至 10240 之间的数字。"),
                 )
+            })
+            .child(label("默认下载线程数"))
+            .child(
+                row()
+                    .child(div().w(px(170.)).child(Input::new(&self.settings.threads)))
+                    .child(
+                        self.preference_button(
+                            "threads-apply",
+                            "应用默认线程数",
+                            true,
+                            threads.is_some_and(|threads| {
+                                threads != self.prefs.default_download_threads
+                            }),
+                            cx,
+                            move |app, _, cx| {
+                                if let Some(threads) = threads {
+                                    app.prefs.default_download_threads = threads;
+                                    app.persist(cx);
+                                }
+                            },
+                        ),
+                    ),
+            )
+            .child(note("新下载未指定线程数时使用此值，不影响已有任务。", p))
+            .when(threads.is_none(), |panel| {
+                panel.child(div().text_color(p.danger).child(DOWNLOAD_THREADS_ERROR))
             })
     }
 

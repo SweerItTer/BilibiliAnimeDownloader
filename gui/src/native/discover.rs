@@ -7,7 +7,7 @@ use crate::{
     backend::{
         self, AdmissionReceipt, AdmissionRequest, Operation, Outcome, PrepareInput, PreparedItem,
     },
-    prefs::sanitize_download_rate,
+    prefs::{parse_download_threads, sanitize_download_rate, DOWNLOAD_THREADS_ERROR},
 };
 use bili_core::{
     AuthSnapshot, Availability, BatchSettings, ContentRef, CoreError, DownloadContext,
@@ -301,6 +301,7 @@ struct Config {
     rows: Vec<ConfigRow>,
     directory: String,
     rate: String,
+    threads: String,
     rate_unit: RateUnit,
     advanced: bool,
     save_default: bool,
@@ -336,6 +337,7 @@ impl Config {
             rows: Vec::new(),
             directory,
             rate: rate.to_string(),
+            threads: String::new(),
             rate_unit,
             advanced: false,
             save_default: false,
@@ -442,7 +444,14 @@ impl Config {
         })
     }
 
-    fn requests(&self, profile: Option<String>, rate: f64) -> Vec<AdmissionRequest> {
+    fn requests(
+        &self,
+        profile: Option<String>,
+        rate: f64,
+        threads: &str,
+        default_threads: u16,
+    ) -> Option<Vec<AdmissionRequest>> {
+        let threads = effective_download_threads(threads, default_threads)?;
         let batch = BatchSettings {
             id: format!("gui-{}", JobId::new()),
             rate_limit: rate_bytes_per_sec(rate, self.rate_unit),
@@ -473,11 +482,12 @@ impl Config {
                         }),
                         batch: Some(batch.clone()),
                         profile_id: profile.clone(),
+                        download_threads: Some(threads),
                     },
                 });
             }
         }
-        requests
+        Some(requests)
     }
 
     fn label(&self, id: u32) -> String {
@@ -510,6 +520,7 @@ impl Config {
 pub(super) struct DiscoverView {
     directory: Entity<InputState>,
     rate: Entity<InputState>,
+    threads: Entity<InputState>,
     rate_unit: Entity<SelectState<Vec<RateUnit>>>,
     config_scroll: ScrollHandle,
     config: Option<Config>,
@@ -526,6 +537,7 @@ impl DiscoverView {
     pub(super) fn new(window: &mut Window, cx: &mut Context<App>) -> Self {
         let directory = cx.new(|cx| InputState::new(window, cx).placeholder("输入绝对路径"));
         let rate = cx.new(|cx| InputState::new(window, cx).placeholder("0"));
+        let threads = cx.new(|cx| InputState::new(window, cx).placeholder("留空用默认"));
         let rate_unit = cx.new(|cx| SelectState::new(RateUnit::ALL.to_vec(), None, window, cx));
         cx.subscribe(&rate_unit, |app, _, event, cx| {
             if let (Some(config), SelectEvent::Confirm(Some(unit))) =
@@ -538,7 +550,7 @@ impl DiscoverView {
             }
         })
         .detach();
-        for input in [&directory, &rate] {
+        for input in [&directory, &rate, &threads] {
             cx.subscribe_in(input, window, |_, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -549,6 +561,7 @@ impl DiscoverView {
         Self {
             directory,
             rate,
+            threads,
             rate_unit,
             config_scroll: ScrollHandle::new(),
             config: None,
@@ -740,6 +753,9 @@ impl App {
                         d.rate.update(cx, |input, cx| {
                             input.set_value(config.rate.clone(), window, cx)
                         });
+                        d.threads.update(cx, |input, cx| {
+                            input.set_value(config.threads.clone(), window, cx)
+                        });
                         d.rate_unit.update(cx, |select, cx| {
                             select.set_selected_value(&config.rate_unit, window, cx);
                         });
@@ -873,7 +889,14 @@ impl App {
         let Some(rate) = rate else {
             return;
         };
-        let selections = config.requests(config.account.profile(self.auth.as_ref()), rate);
+        let Some(selections) = config.requests(
+            config.account.profile(self.auth.as_ref()),
+            rate,
+            d.threads.read(cx).value().as_ref(),
+            self.prefs.default_download_threads,
+        ) else {
+            return;
+        };
         config.message = None;
         d.message = None;
         d.retry = None;
@@ -900,6 +923,7 @@ impl App {
         if let Some(config) = &mut d.config {
             config.directory = d.directory.read(cx).value().to_string();
             config.rate = d.rate.read(cx).value().to_string();
+            config.threads = d.threads.read(cx).value().to_string();
         }
         d.message = None;
         d.retry = None;
@@ -918,6 +942,11 @@ impl App {
         let directory = d.directory.read(cx).value();
         let path_ok = std::path::Path::new(directory.as_ref()).is_absolute();
         let rate = rate_value(d.rate.read(cx).value().as_ref());
+        let threads_valid = effective_download_threads(
+            d.threads.read(cx).value().as_ref(),
+            self.prefs.default_download_threads,
+        )
+        .is_some();
         let count = config.chosen_count();
         let mut accounts = row()
             .child(action(
@@ -967,6 +996,9 @@ impl App {
                 .justify_between()
                 .child(div().flex_shrink_0().child("高级配置"))
                 .when(!config.advanced, |el| {
+                    if !threads_valid {
+                        return el.child(warning(DOWNLOAD_THREADS_ERROR, p));
+                    }
                     let limit = match rate {
                         Some(0.0) => "不限速".to_owned(),
                         Some(value) => format!("限速 {} {}", value, config.rate_unit.label()),
@@ -1004,13 +1036,28 @@ impl App {
                                         .child(Select::new(&d.rate_unit).disabled(!enabled)),
                                 ),
                         )
-                        .child(muted("0 = 不限", p)),
+                        .child(muted("0 = 不限", p))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child("下载线程数")
+                                .child(
+                                    div()
+                                        .w(px(100.))
+                                        .child(Input::new(&d.threads).disabled(!enabled)),
+                                ),
+                        ),
                 )
                 .when(rate.is_none(), |el| {
                     el.child(warning(
                         format!("请输入 0–{MAX_RATE_VALUE} 之间的数字。"),
                         p,
                     ))
+                })
+                .when(!threads_valid, |el| {
+                    el.child(warning(DOWNLOAD_THREADS_ERROR, p))
                 })
                 .child(
                     row()
@@ -1174,8 +1221,13 @@ impl App {
                     })),
             );
         }
-        let can_submit =
-            enabled && count > 0 && valid && account_issue.is_none() && path_ok && rate.is_some();
+        let can_submit = enabled
+            && count > 0
+            && valid
+            && account_issue.is_none()
+            && path_ok
+            && rate.is_some()
+            && threads_valid;
         column()
             .flex_1()
             .min_h_0()
@@ -1705,6 +1757,15 @@ fn rate_value(value: &str) -> Option<f64> {
         .filter(|rate| (0.0..=MAX_RATE_VALUE).contains(rate))
 }
 
+fn effective_download_threads(input: &str, default: u16) -> Option<u16> {
+    let input = input.trim();
+    if input.is_empty() {
+        Some(default)
+    } else {
+        parse_download_threads(input)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1759,8 +1820,7 @@ mod tests {
         assert_eq!(common_category([All]), None);
     }
 
-    #[test]
-    fn a_strict_quality_must_work_for_every_selected_part() {
+    fn two_part_config() -> (Config, Vec<PartRef>) {
         let aid = Aid::new(1).unwrap();
         let reference = ContentRef::Video(aid);
         let parts: Vec<_> = (1..=2)
@@ -1837,11 +1897,36 @@ mod tests {
             RateUnit::MiBPerSec,
         );
         config.accept(vec![prepared], None, HashSet::new());
+        (config, selected)
+    }
+
+    #[test]
+    fn selected_parts_capture_the_current_default_or_explicit_thread_count() {
+        let (config, _) = two_part_config();
+        let requests = |input, default| config.requests(None, 0., input, default);
+        for (input, default, expected) in
+            [("", 4, 4), (" ", 12, 12), ("1", 12, 1), ("128", 12, 128)]
+        {
+            let selected = requests(input, default).unwrap();
+            assert_eq!(selected.len(), 2);
+            for request in selected {
+                assert_eq!(request.context.download_threads, Some(expected));
+            }
+        }
+        for invalid in ["0", "129", "2.5"] {
+            assert!(requests(invalid, 4).is_none());
+        }
+    }
+
+    #[test]
+    fn a_strict_quality_must_work_for_every_selected_part() {
+        let (mut config, selected) = two_part_config();
         assert_eq!(config.rows[0].quality, Some(64));
         config.rows[0].quality = Some(80);
         assert!(!config.valid_rows());
         config.rows[0].selected.remove(&selected[1]);
         assert!(config.valid_rows());
-        assert_eq!(config.requests(None, 0.)[0].selection.quality, Some(80));
+        let requests = config.requests(None, 0., "", 4).unwrap();
+        assert_eq!(requests[0].selection.quality, Some(80));
     }
 }

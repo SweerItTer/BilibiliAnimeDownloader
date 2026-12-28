@@ -630,12 +630,18 @@ pub struct BatchSettings {
     pub id: String,
     pub rate_limit: Option<u64>,
 }
+
+pub const MAX_DOWNLOAD_THREADS: u16 = 128;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DownloadContext {
     pub project: Option<SourceProject>,
     pub batch: Option<BatchSettings>,
     /// An opaque credential profile identifier; None means anonymous.
     pub profile_id: Option<String>,
+    /// Per-job resource transfer concurrency; None uses a single connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_threads: Option<u16>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamPlan {

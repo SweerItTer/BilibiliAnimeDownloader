@@ -79,6 +79,28 @@ pub fn sanitize_download_rate(rate: f64) -> f64 {
     }
 }
 
+const DEFAULT_DOWNLOAD_THREADS: u16 = 4;
+pub(crate) const DOWNLOAD_THREADS_ERROR: &str = "请输入 1–128 之间的整数。";
+
+fn valid_download_threads(threads: &u16) -> bool {
+    (1..=bili_core::MAX_DOWNLOAD_THREADS).contains(threads)
+}
+
+pub(crate) fn parse_download_threads(input: &str) -> Option<u16> {
+    input.trim().parse().ok().filter(valid_download_threads)
+}
+
+fn deserialize_download_threads<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<u16, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value
+        .as_u64()
+        .and_then(|threads| u16::try_from(threads).ok())
+        .filter(valid_download_threads)
+        .unwrap_or(DEFAULT_DOWNLOAD_THREADS))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GuiPrefs {
@@ -116,6 +138,9 @@ pub struct GuiPrefs {
     pub output: Option<PathBuf>,
     /// Initial shared batch rate in MiB/s for new drafts; zero is unlimited.
     pub default_download_rate_mib: f64,
+    /// Per-download default resolved when a draft is submitted without an override.
+    #[serde(deserialize_with = "deserialize_download_threads")]
+    pub default_download_threads: u16,
     /// Shared protocol preferences; this file never contains account credentials.
     pub update: bili_core::update::UpdateSettings,
     /// Unix seconds of the last successful or failed check. No credentials.
@@ -152,6 +177,7 @@ impl Default for GuiPrefs {
             remember_login: false,
             output: None,
             default_download_rate_mib: 0.0,
+            default_download_threads: DEFAULT_DOWNLOAD_THREADS,
             update: bili_core::update::UpdateSettings::default(),
             last_check: 0,
             storage_path: None,
@@ -191,6 +217,9 @@ impl GuiPrefs {
         self.blur = self.blur.clamp(0.0, 100.0);
         self.ui_scale = self.ui_scale.clamp(0.8, 1.3);
         self.default_download_rate_mib = sanitize_download_rate(self.default_download_rate_mib);
+        if !valid_download_threads(&self.default_download_threads) {
+            self.default_download_threads = DEFAULT_DOWNLOAD_THREADS;
+        }
         self
     }
 
@@ -430,6 +459,41 @@ mod tests {
             .default_download_rate_mib,
             MAX_DOWNLOAD_RATE_MIB
         );
+    }
+
+    #[test]
+    fn download_threads_preserve_other_settings_and_default_for_old_or_invalid_data() {
+        let older: GuiPrefs = serde_json::from_str(r#"{"confirm_close":false}"#).unwrap();
+        assert_eq!(older.default_download_threads, 4);
+        assert!(!older.confirm_close);
+
+        for threads in [1, 128] {
+            let prefs = GuiPrefs {
+                default_download_threads: threads,
+                ..older.clone()
+            };
+            let restored: GuiPrefs =
+                serde_json::from_str(&serde_json::to_string(&prefs).unwrap()).unwrap();
+            assert_eq!(restored.default_download_threads, threads);
+        }
+
+        for invalid in ["0", "129", "-1", "2.5", r#""8""#, "null", "65536"] {
+            let restored: GuiPrefs = serde_json::from_str(&format!(
+                r#"{{"confirm_close":false,"default_download_threads":{invalid}}}"#
+            ))
+            .unwrap();
+            assert_eq!(restored.default_download_threads, 4);
+            assert!(!restored.confirm_close);
+        }
+    }
+
+    #[test]
+    fn download_thread_input_requires_an_integer_in_range() {
+        assert_eq!(parse_download_threads(" 1 "), Some(1));
+        assert_eq!(parse_download_threads("128"), Some(128));
+        for invalid in ["", " ", "0", "129", "2.0", "-1", "foo"] {
+            assert_eq!(parse_download_threads(invalid), None);
+        }
     }
 
     #[test]
