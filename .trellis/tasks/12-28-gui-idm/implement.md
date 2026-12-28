@@ -89,3 +89,22 @@ collapsed/expanded advanced, toolbar enable/disable, status bar, caption buttons
 - ✨ feat(gui): group the download queue with collapsible headers and batch actions (S2)
 - ✨ feat(gui): present download configuration as a grid with collapsible advanced settings (S3)
 - ♻️ refactor(gui): make the queue the main window and add link paste/clipboard intake (S4)
+
+## Status (2026-12-28)
+
+Implemented and committed on `feat/gui-idm` (`43d473e`..`a9e696c`), docs in `6d8e7f2`. Nothing pushed.
+
+Verified after the last edit: `cargo fmt --check` clean; `cargo clippy -p gui -p bili_core
+-p core-cli --all-targets -D warnings` clean; `cargo test -p gui` → `native::` 12/0,
+`prefs::` 10/0, `backend::` 9/0; Windows MSVC `cargo build -p gui --release --locked` exit 0.
+
+**S5 / AC12 (headless visual acceptance) is NOT done — blocked on a user decision.**
+Per spec §29 the approved path is private Xvfb + nested Sway. On this host:
+`sway` is not installed, apt candidate is 1.7 (spec wants recent), `sudo` needs a password.
+Direct GPUI on Xvfb with lavapipe renders nothing (renderer initialises on llvmpipe, window is
+`IsViewable`, capture is 0.00 % non-black), matching the spec warning. GPUI's own
+`platform/linux/headless` client is an event loop without a renderer and cannot satisfy AC12.
+Real-input driving on the user's desktop is forbidden by user directive.
+
+Follow-ups not in this change: account button still on the rail (R1.3); per-batch thread
+count is impossible in core (`max_jobs` fixed at `CoreService::new`) and stays a settings value.
