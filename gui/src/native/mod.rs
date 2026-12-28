@@ -25,7 +25,7 @@ use std::{
     sync::{mpsc::Sender, Arc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use widgets::{button, heading, Palette};
+use widgets::{button, caption_button, heading, Palette};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
@@ -692,8 +692,8 @@ impl Render for App {
             .flex_col()
             .flex_shrink_0()
             .w(px(rail_width))
-            .p_3()
-            .gap_2()
+            .p_2()
+            .gap_1()
             .bg(
                 if has_background && self.prefs.background_scope == BackgroundScope::Full {
                     Rgba { a: 0.86, ..p.rail }
@@ -713,8 +713,7 @@ impl Render for App {
                     .id(id)
                     .focusable()
                     .tab_stop(true)
-                    .cursor_pointer()
-                    .h(px(40.))
+                    .h(px(34.))
                     .px_3()
                     .rounded(px(8.))
                     .flex()
@@ -762,36 +761,27 @@ impl Render for App {
                         })
                     }),
             )
-            .child(
-                button("minimize", "−", p, false)
-                    .min_h(px(24.))
-                    .when(cfg!(windows), |el| {
-                        el.window_control_area(WindowControlArea::Min)
-                    })
-                    .when(!cfg!(windows), |el| {
-                        el.on_click(|_, window, _| window.minimize_window())
-                    }),
-            )
-            .child(
-                button("maximize", "□", p, false)
-                    .min_h(px(24.))
-                    .when(cfg!(windows), |el| {
-                        el.window_control_area(WindowControlArea::Max)
-                    })
-                    .when(!cfg!(windows), |el| {
-                        el.on_click(|_, window, _| window.zoom_window())
-                    }),
-            )
-            .child(
-                button("close", "×", p, false)
-                    .min_h(px(24.))
-                    .when(cfg!(windows), |el| {
-                        el.window_control_area(WindowControlArea::Close)
-                    })
-                    .when(!cfg!(windows), |el| {
-                        el.on_click(cx.listener(|app, _, window, cx| app.request_close(window, cx)))
-                    }),
-            );
+            .child(caption_button(
+                "minimize",
+                "−",
+                WindowControlArea::Min,
+                p,
+                cx.listener(|_, _, window, _| window.minimize_window()),
+            ))
+            .child(caption_button(
+                "maximize",
+                "□",
+                WindowControlArea::Max,
+                p,
+                cx.listener(|_, _, window, _| window.zoom_window()),
+            ))
+            .child(caption_button(
+                "close",
+                "×",
+                WindowControlArea::Close,
+                p,
+                cx.listener(|app, _, window, cx| app.request_close(window, cx)),
+            ));
         let page = match self.page {
             Page::Discover => self.render_discover(window, cx),
             Page::Downloads => self.render_downloads(window, cx),

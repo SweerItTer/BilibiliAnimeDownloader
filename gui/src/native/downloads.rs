@@ -5,8 +5,8 @@ use super::{
 };
 use crate::backend::{self, Operation, Outcome};
 use bili_core::{
-    ContentRef, ErrorCode, JobAction, JobId, JobPhase, JobSnapshot, OutputInfo, RemoveMode,
-    SearchCategory, SourceProject,
+    ContentRef, ErrorCode, JobAction, JobId, JobPhase, JobSnapshot, OutputInfo, QueueSnapshot,
+    RemoveMode, SearchCategory, SourceProject,
 };
 use gpui::{
     div, img, prelude::*, px, relative, AnyElement, ClickEvent, Div, ObjectFit, SharedString,
@@ -30,9 +30,8 @@ enum Filter {
     Failed,
     Completed,
 }
-
 impl Filter {
-    fn of(job: &JobSnapshot) -> Self {
+    fn of(job: &JobSnapshot) -> Filter {
         if matches!(job.phase, JobPhase::Failed | JobPhase::NeedsAttention)
             || job
                 .components
@@ -46,6 +45,15 @@ impl Filter {
             Self::Active
         }
     }
+}
+
+/// `(进行中, 失败, 已完成)` task counts for the Discover home summary.
+pub(super) fn queue_counts(snapshot: &QueueSnapshot) -> [usize; 3] {
+    let mut counts = [0; 3];
+    for job in &snapshot.jobs {
+        counts[Filter::of(job) as usize] += 1;
+    }
+    counts
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -220,12 +228,11 @@ impl App {
     ) -> AnyElement {
         let p = self.palette();
         let snapshot = self.snapshot.clone();
-        let mut counts = [0; 3];
+        let counts = queue_counts(&snapshot);
         let mut projects = Vec::<Project<'_>>::new();
         let mut positions = HashMap::new();
         for job in &snapshot.jobs {
             let filter = Filter::of(job);
-            counts[filter as usize] += 1;
             if self
                 .queue
                 .project

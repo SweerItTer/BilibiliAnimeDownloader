@@ -223,8 +223,8 @@ fn main() {
         gpui_component::set_locale("zh-CN");
         gpui_component::init(cx);
         let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(1180.), px(800.)), cx)),
-            window_min_size: Some(size(px(900.), px(640.))),
+            window_bounds: Some(WindowBounds::centered(size(px(960.), px(680.)), cx)),
+            window_min_size: Some(size(px(720.), px(480.))),
             titlebar: Some(TitlebarOptions {
                 title: Some("BiliDL".into()),
                 appears_transparent: true,

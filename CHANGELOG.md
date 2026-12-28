@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### 🐞 Fixes
+
+- Fix the Windows minimize, maximize, and close controls doing nothing: the caption buttons were focusable, which made GPUI swallow the non-client press before the platform could act on them, and they had no fallback for clicks that Windows reports as client area.
+- Open the GUI to a smaller 960×680 window with a tighter navigation rail, and show the queue summary (in progress, failed, completed) with a way into the download list on the Discover page before any search, so the landing view carries real state instead of empty space.
+
+### 👷 CI/CD
+
+- Run each target's locked tests and the GUI build as separate jobs in parallel with the CLI/SDK build instead of one serial chain, keeping every check and the `CI result` gate.
+
 ## [2.0.0-alpha.8] - 2026-12-27
 
 ### ✨ Features

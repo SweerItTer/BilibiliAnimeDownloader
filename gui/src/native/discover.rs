@@ -1,5 +1,6 @@
 //! Discover, detail and download configuration share one native view and one worker.
 use super::{
+    downloads::queue_counts,
     widgets::{action_button, heading, Palette},
     App, Page,
 };
@@ -1249,10 +1250,60 @@ impl App {
             .child(scroll(
                 "find-results",
                 &d.results_scroll,
-                column().gap_3().child(options).child(results),
+                column()
+                    .gap_3()
+                    .child(options)
+                    .when(d.results.is_none() && !self.pending, |column| {
+                        column.child(self.home_summary(p, cx))
+                    })
+                    .child(results),
                 p,
             ))
             .child(footer)
+    }
+
+    /// Downloader-first landing panel: the queue state a downloader opens to, plus the way in.
+    fn home_summary(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let [active, failed, completed] = queue_counts(&self.snapshot);
+        let ready = self.ready;
+        panel(p)
+            .child(heading("下载", p))
+            .child(
+                row().children(
+                    [
+                        ("进行中", active, p.text),
+                        ("失败", failed, p.danger),
+                        ("已完成", completed, p.muted),
+                    ]
+                    .map(|(label, count, color)| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_lg().text_color(color).child(count.to_string()))
+                            .child(muted(label, p))
+                    }),
+                ),
+            )
+            .child(muted(
+                if !ready {
+                    "下载服务尚未就绪。"
+                } else if active + failed + completed == 0 {
+                    "队列为空。粘贴链接或搜索后选择分 P、剧集开始下载。"
+                } else {
+                    "失败任务可在下载页重试或更换账号。"
+                },
+                p,
+            ))
+            .child(action(
+                cx,
+                p,
+                "home-open-queue",
+                "打开下载队列",
+                true,
+                true,
+                |app, _, cx| app.navigate(Page::Downloads, cx),
+            ))
     }
 
     fn search_options(&self, p: Palette, cx: &mut Context<Self>) -> Div {
