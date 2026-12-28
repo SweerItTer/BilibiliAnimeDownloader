@@ -1,6 +1,5 @@
-//! Discover, detail and download configuration share one native view and one worker.
+//! Link resolution and native download configuration.
 use super::{
-    downloads::queue_counts,
     widgets::{action_button, heading, Palette},
     App, Page,
 };
@@ -11,15 +10,13 @@ use crate::{
     prefs::sanitize_download_rate,
 };
 use bili_core::{
-    AuthSnapshot, Availability, BatchSettings, BrowseConditions, BrowseQuery, CandidatePage,
-    ContentRef, CoreError, DownloadContext, DownloadSelection, ErrorCode, JobId, MediaItem,
-    MergePolicy, Part, PartRef, PgcSection, QualityCatalog, SearchCategory, SearchFilter,
-    SearchQuery, SearchSort, SidecarPolicy, SourceProject, SubtitleSelection,
+    AuthSnapshot, Availability, BatchSettings, ContentRef, CoreError, DownloadContext,
+    DownloadSelection, ErrorCode, JobId, MergePolicy, Part, PartRef, QualityCatalog,
+    SearchCategory, SidecarPolicy, SourceProject, SubtitleSelection,
 };
 use gpui::{
-    div, img, point, prelude::*, px, AnyElement, Context, Div, ElementId, Entity, Focusable,
-    KeyDownEvent, ObjectFit, PathPromptOptions, RenderImage, ScrollHandle, SharedString, Stateful,
-    Window,
+    div, point, prelude::*, px, Context, Div, ElementId, Entity, KeyDownEvent, PathPromptOptions,
+    ScrollHandle, SharedString, Stateful, Window,
 };
 use gpui_component::{
     input::{Input, InputEvent, InputState},
@@ -27,7 +24,7 @@ use gpui_component::{
     select::{Select, SelectEvent, SelectItem, SelectState},
     switch::Switch,
     tooltip::Tooltip,
-    Disableable, StyledExt,
+    Disableable,
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -131,35 +128,10 @@ fn common_category(categories: impl IntoIterator<Item = SearchCategory>) -> Opti
 }
 
 #[derive(Clone)]
-enum Listing {
-    Search(SearchQuery),
-    Browse(BrowseQuery),
-}
-
-impl Listing {
-    fn page(&self) -> u32 {
-        match self {
-            Self::Search(q) => q.page,
-            Self::Browse(q) => q.page,
-        }
-    }
-
-    fn with_page(mut self, page: u32) -> Self {
-        match &mut self {
-            Self::Search(q) => q.page = page,
-            Self::Browse(q) => q.page = page,
-        }
-        self
-    }
-}
-
-#[derive(Clone)]
 enum ReadRequest {
-    List(Listing),
-    Conditions(PgcSection),
     Detail {
         input: String,
-        category: Option<SearchCategory>,
+        clipboard: bool,
     },
     Prepare {
         inputs: Vec<PrepareInput>,
@@ -171,9 +143,6 @@ enum ReadRequest {
 impl ReadRequest {
     fn operation(self) -> Operation {
         match self {
-            Self::List(Listing::Search(q)) => Operation::Search(q),
-            Self::List(Listing::Browse(q)) => Operation::Browse(q),
-            Self::Conditions(section) => Operation::BrowseConditions(section),
             Self::Detail { input, .. } => Operation::Resolve(input),
             Self::Prepare {
                 inputs,
@@ -186,24 +155,6 @@ impl ReadRequest {
             },
         }
     }
-}
-
-struct Detail {
-    item: MediaItem,
-    category: SearchCategory,
-    selected: HashSet<PartRef>,
-}
-
-type DetailDraftKey = (ContentRef, Vec<PartRef>);
-
-fn detail_draft_key(item: &MediaItem) -> DetailDraftKey {
-    (
-        item.reference.clone(),
-        item.parts
-            .iter()
-            .map(|part| part.reference.clone())
-            .collect(),
-    )
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -557,32 +508,12 @@ impl Config {
 }
 
 pub(super) struct DiscoverView {
-    keyword: Entity<InputState>,
-    focus_keyword: bool,
-    page_number: Entity<InputState>,
     directory: Entity<InputState>,
     rate: Entity<InputState>,
     rate_unit: Entity<SelectState<Vec<RateUnit>>>,
-    category: SearchCategory,
-    sort: SearchSort,
-    channel: Option<u32>,
-    conditions: HashMap<PgcSection, BrowseConditions>,
-    browse_history: HashMap<PgcSection, BrowseQuery>,
-    section: Option<PgcSection>,
-    listing: Option<Listing>,
-    results: Option<CandidatePage>,
-    results_scroll: ScrollHandle,
-    detail_scroll: ScrollHandle,
     config_scroll: ScrollHandle,
-    show_filters: bool,
-    open_filter: Option<usize>,
-    bulk: bool,
-    selected: Vec<(ContentRef, SearchCategory)>,
-    detail: Option<Detail>,
-    detail_drafts: HashMap<DetailDraftKey, HashSet<PartRef>>,
     config: Option<Config>,
     config_drafts: HashMap<Intent, Config>,
-    configuring: bool,
     request: Option<ReadRequest>,
     retry: Option<ReadRequest>,
     cancelled: bool,
@@ -593,9 +524,6 @@ pub(super) struct DiscoverView {
 
 impl DiscoverView {
     pub(super) fn new(window: &mut Window, cx: &mut Context<App>) -> Self {
-        let keyword =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入关键词，或粘贴链接 / 编号"));
-        let page_number = cx.new(|cx| InputState::new(window, cx).placeholder("页码"));
         let directory = cx.new(|cx| InputState::new(window, cx).placeholder("输入绝对路径"));
         let rate = cx.new(|cx| InputState::new(window, cx).placeholder("0"));
         let rate_unit = cx.new(|cx| SelectState::new(RateUnit::ALL.to_vec(), None, window, cx));
@@ -610,20 +538,6 @@ impl DiscoverView {
             }
         })
         .detach();
-        for (input, action) in [
-            (
-                &keyword,
-                App::search_input as fn(&mut App, &mut Context<App>),
-            ),
-            (&page_number, App::jump_page),
-        ] {
-            cx.subscribe_in(input, window, move |app, _, event, _, cx| {
-                if matches!(event, InputEvent::PressEnter { secondary: false }) {
-                    action(app, cx);
-                }
-            })
-            .detach();
-        }
         for input in [&directory, &rate] {
             cx.subscribe_in(input, window, |_, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -633,32 +547,12 @@ impl DiscoverView {
             .detach();
         }
         Self {
-            keyword,
-            focus_keyword: false,
-            page_number,
             directory,
             rate,
             rate_unit,
-            category: SearchCategory::Video,
-            sort: SearchSort::Relevance,
-            channel: None,
-            conditions: HashMap::new(),
-            browse_history: HashMap::new(),
-            section: None,
-            listing: None,
-            results: None,
-            results_scroll: ScrollHandle::new(),
-            detail_scroll: ScrollHandle::new(),
             config_scroll: ScrollHandle::new(),
-            show_filters: false,
-            open_filter: None,
-            bulk: false,
-            selected: Vec::new(),
-            detail: None,
-            detail_drafts: HashMap::new(),
             config: None,
             config_drafts: HashMap::new(),
-            configuring: false,
             request: None,
             retry: None,
             cancelled: false,
@@ -667,27 +561,31 @@ impl DiscoverView {
             message: None,
         }
     }
-
-    fn last_page(&self) -> Option<u32> {
-        self.results
-            .as_ref()?
-            .pages
-            .first()
-            .and_then(|p| {
-                p.total_pages.or_else(|| {
-                    p.total
-                        .zip(p.page_size)
-                        .filter(|(_, size)| *size > 0)
-                        .map(|(count, size)| count.div_ceil(size as u64).clamp(1, 1000) as u32)
-                })
-            })
-            .map(|page| page.clamp(1, 1000))
-    }
 }
 
 impl App {
-    fn discover_available(&self) -> bool {
+    pub(super) fn discover_available(&self) -> bool {
         self.ready && !self.pending && !self.closing && self.awaiting_snapshot.is_empty()
+    }
+
+    pub(super) fn resolve_download(&mut self, text: &str, clipboard: bool, cx: &mut Context<Self>) {
+        let input = text.trim();
+        if input.is_empty() {
+            return;
+        }
+        if !self.discover_available() {
+            if clipboard {
+                self.queued_clipboard = Some(input.to_owned());
+            }
+            return;
+        }
+        self.discover_read(
+            ReadRequest::Detail {
+                input: input.to_owned(),
+                clipboard,
+            },
+            cx,
+        );
     }
 
     fn discover_read(&mut self, request: ReadRequest, cx: &mut Context<Self>) {
@@ -708,10 +606,7 @@ impl App {
     pub(super) fn discover_cancelled(&mut self) {
         let d = &mut self.discover;
         d.cancelled = d.request.is_some() || d.submitting;
-        if matches!(
-            d.request,
-            Some(ReadRequest::List(_) | ReadRequest::Conditions(_) | ReadRequest::Detail { .. })
-        ) {
+        if matches!(d.request, Some(ReadRequest::Detail { .. })) {
             d.request = None;
             d.message = Some("已取消，保留原有内容。".to_owned());
         }
@@ -731,23 +626,27 @@ impl App {
             return false;
         }
         d.cancelled = false;
+        if error.code == ErrorCode::InvalidInput
+            && matches!(
+                request,
+                Some(ReadRequest::Detail {
+                    clipboard: true,
+                    ..
+                })
+            )
+        {
+            return true;
+        }
         let mut message = backend::error_message(error);
         if let Some(hint) = backend::error_hint(error) {
             message.push_str(" · ");
             message.push_str(&hint);
         }
-        if matches!(
-            &request,
-            Some(ReadRequest::List(_) | ReadRequest::Conditions(_))
-        ) && d.results.is_some()
-        {
-            message.push_str(" 仍显示上次的结果。");
-        }
         d.message = Some(message);
         if error.code != ErrorCode::Cancelled {
             d.retry = request;
         }
-        true
+        matches!(self.page, Page::Downloads | Page::NewDownload)
     }
 
     pub(super) fn discover_outcome(
@@ -758,109 +657,34 @@ impl App {
     ) -> Option<Outcome> {
         let d = &mut self.discover;
         match outcome {
-            Outcome::Search(results) => {
-                let request = d.request.take();
-                if std::mem::take(&mut d.cancelled) {
-                    return None;
-                }
-                let Some(ReadRequest::List(listing)) = request else {
-                    return Some(Outcome::Search(results));
-                };
-                let page = listing.page();
-                match &listing {
-                    Listing::Browse(query) => {
-                        d.category = query.section.category();
-                        d.section = Some(query.section);
-                        d.browse_history.insert(query.section, query.clone());
-                    }
-                    Listing::Search(query) => {
-                        d.category = query.category;
-                        d.sort = query.sort;
-                        d.channel = query.filter.video_channel;
-                    }
-                }
-                d.results = Some(results);
-                d.listing = Some(listing);
-                d.results_scroll.set_offset(point(px(0.), px(0.)));
-                d.page_number.update(cx, |input, cx| {
-                    input.set_value(page.to_string(), window, cx)
-                });
-            }
-            Outcome::BrowseConditions(conditions) => {
+            Outcome::Detail(item) => {
                 d.request = None;
                 if std::mem::take(&mut d.cancelled) {
                     return None;
                 }
-                let section = conditions.section;
-                let mut query = d
-                    .browse_history
-                    .get(&section)
-                    .cloned()
-                    .unwrap_or_else(|| BrowseQuery::new(section));
-                // A section always gets its own query; only shared conditions
-                // carry over from the previous browse context.
-                if let Some(Listing::Browse(previous)) = &d.listing {
-                    if previous.section != section {
-                        for group in &conditions.filters {
-                            if let Some(value) = previous.filters.get(&group.field) {
-                                query.filters.insert(group.field, value.clone());
-                            }
-                        }
-                        query.order = previous.order;
-                        query.sort = previous.sort;
-                    }
-                }
-                query.page = 1;
-                query.filters.retain(|field, value| {
-                    conditions
-                        .filters
-                        .iter()
-                        .any(|g| g.field == *field && g.choices.iter().any(|c| &c.value == value))
-                });
-                if !conditions
-                    .orders
-                    .iter()
-                    .any(|order| query.order == Some(order.id) && order.sorts.contains(&query.sort))
-                {
-                    query.order = conditions.orders.first().map(|order| order.id);
-                    query.sort = conditions
-                        .orders
-                        .first()
-                        .and_then(|order| order.sorts.first())
-                        .copied()
-                        .unwrap_or(0);
-                }
-                d.conditions.insert(section, conditions);
-                self.discover_read(ReadRequest::List(Listing::Browse(query)), cx);
-            }
-            Outcome::Detail(item) => {
-                let request = d.request.take();
-                if std::mem::take(&mut d.cancelled) {
+                if item.parts.is_empty() {
+                    self.error = Some("此内容暂无可下载分集。".to_owned());
                     return None;
                 }
-                let category = match request {
-                    Some(ReadRequest::Detail { category, .. }) => category,
-                    _ => None,
-                }
-                .or_else(|| item.source.as_ref().and_then(|s| s.category))
-                .unwrap_or(SearchCategory::All);
-                let mut selected = d
-                    .detail_drafts
-                    .remove(&detail_draft_key(&item))
-                    .unwrap_or_else(|| {
-                        if let [part] = &item.parts[..] {
-                            HashSet::from([part.reference.clone()])
-                        } else {
-                            HashSet::new()
-                        }
-                    });
-                selected.retain(|r| item.parts.iter().any(|p| p.reference == *r));
-                d.detail = Some(Detail {
-                    item,
-                    category,
-                    selected,
-                });
-                d.detail_scroll.set_offset(point(px(0.), px(0.)));
+                let category = item
+                    .source
+                    .as_ref()
+                    .and_then(|source| source.category)
+                    .unwrap_or(SearchCategory::All);
+                // Core narrows ?p= and episode links to their explicit part. Prepare
+                // from the canonical reference with that selection carried forward.
+                let parts = match item.parts.as_slice() {
+                    [part] => vec![part.reference.clone()],
+                    _ => Vec::new(),
+                };
+                self.prepare(
+                    vec![PrepareInput {
+                        input: reference_input(&item.reference),
+                        parts: Some(parts),
+                        category,
+                    }],
+                    cx,
+                );
             }
             Outcome::Prepared {
                 items,
@@ -883,6 +707,10 @@ impl App {
                     }
                 }
                 if !refresh {
+                    if self.page == Page::NewDownload {
+                        self.save_config_draft(cx);
+                    }
+                    let d = &mut self.discover;
                     let intent = Config::intent(&items);
                     let reuse = d
                         .config
@@ -917,7 +745,7 @@ impl App {
                         });
                     }
                     d.config_scroll.set_offset(point(px(0.), px(0.)));
-                    d.configuring = true;
+                    self.navigate(Page::NewDownload, cx);
                 }
                 if let Some(config) = self.discover.config.as_mut() {
                     let verification_required = !refresh
@@ -963,9 +791,6 @@ impl App {
                 if let Some(config) = &mut d.config {
                     for receipt in receipts {
                         let part = &receipt.plan.part;
-                        if let Some(detail) = &mut d.detail {
-                            detail.selected.remove(part);
-                        }
                         for row in &mut config.rows {
                             if row.selected.remove(part) && row.selected.is_empty() {
                                 row.fulfilled = true;
@@ -990,106 +815,6 @@ impl App {
         }
         cx.notify();
         None
-    }
-
-    fn search_input(&mut self, cx: &mut Context<Self>) {
-        if !self.discover_available() {
-            return;
-        }
-        let input = self.discover.keyword.read(cx).value();
-        let input = input.trim();
-        if input.is_empty() {
-            return;
-        }
-        if is_content(input) {
-            self.discover_read(
-                ReadRequest::Detail {
-                    input: input.to_owned(),
-                    category: None,
-                },
-                cx,
-            );
-        } else {
-            self.search_keyword(input, cx);
-        }
-    }
-
-    fn search_keyword(&mut self, input: &str, cx: &mut Context<Self>) {
-        let d = &self.discover;
-        let query = SearchQuery {
-            keyword: input.to_owned(),
-            category: d.category,
-            page: 1,
-            sort: d.sort,
-            filter: SearchFilter {
-                video_channel: d.channel,
-            },
-        };
-        if let Err(error) = query.validate() {
-            self.discover.message = Some(backend::error_message(&error));
-            cx.notify();
-        } else {
-            self.discover_read(ReadRequest::List(Listing::Search(query)), cx);
-        }
-    }
-
-    fn apply_search_options(&mut self, cx: &mut Context<Self>) {
-        let keyword = self.discover.keyword.read(cx).value();
-        if !keyword.trim().is_empty() && !is_content(keyword.trim()) {
-            self.search_keyword(keyword.trim(), cx);
-        }
-        cx.notify();
-    }
-
-    fn browse_section(&mut self, section: PgcSection, cx: &mut Context<Self>) {
-        self.discover.category = section.category();
-        self.discover.section = Some(section);
-        self.discover.sort = SearchSort::Relevance;
-        self.discover.channel = None;
-        self.discover.open_filter = None;
-        self.discover_read(ReadRequest::Conditions(section), cx);
-    }
-
-    fn browse_query(&mut self, edit: impl FnOnce(&mut BrowseQuery), cx: &mut Context<Self>) {
-        let Some(section) = self.discover.section else {
-            return;
-        };
-        let mut query = self
-            .discover
-            .browse_history
-            .get(&section)
-            .cloned()
-            .unwrap_or_else(|| BrowseQuery::new(section));
-        edit(&mut query);
-        query.page = 1;
-        self.discover_read(ReadRequest::List(Listing::Browse(query)), cx);
-    }
-
-    fn navigate_page(&mut self, page: u32, cx: &mut Context<Self>) {
-        if let Some(listing) = self.discover.listing.clone() {
-            self.discover_read(ReadRequest::List(listing.with_page(page)), cx);
-        }
-    }
-
-    fn jump_page(&mut self, cx: &mut Context<Self>) {
-        if !self.discover_available() || self.discover.listing.is_none() {
-            return;
-        }
-        let max = self.discover.last_page().unwrap_or(1000);
-        let page = self
-            .discover
-            .page_number
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<u32>();
-        match page {
-            Ok(page) if (1..=max).contains(&page) => self.navigate_page(page, cx),
-            _ => {
-                self.discover.message = Some(format!("请输入 1–{max} 之间的整数页码。"));
-                cx.notify();
-            }
-        }
     }
 
     fn prepare(&mut self, inputs: Vec<PrepareInput>, cx: &mut Context<Self>) {
@@ -1170,818 +895,19 @@ impl App {
         self.discover.default_pending = default.filter(|_| self.pending);
     }
 
-    pub(super) fn open_discovery_home(&mut self, focus_keyword: bool, cx: &mut Context<Self>) {
-        if self.discover.configuring {
-            self.back_from_config(cx);
-        }
-        if self.discover.detail.is_some() {
-            self.back_from_detail(cx);
-        }
-        if self.page == Page::Discover {
-            // A pending detail or preparation must not take us back out of search.
-            self.navigation = self.navigation.wrapping_add(1);
-        }
-        self.discover.focus_keyword = focus_keyword;
-        self.navigate(Page::Discover, cx);
-    }
-
-    fn back_from_config(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn save_config_draft(&mut self, cx: &mut Context<Self>) {
         let d = &mut self.discover;
         if let Some(config) = &mut d.config {
             config.directory = d.directory.read(cx).value().to_string();
             config.rate = d.rate.read(cx).value().to_string();
         }
-        d.configuring = false;
         d.message = None;
         d.retry = None;
-        cx.notify();
-    }
-
-    fn back_from_detail(&mut self, cx: &mut Context<Self>) {
-        let d = &mut self.discover;
-        if let Some(detail) = d.detail.take() {
-            d.detail_drafts
-                .insert(detail_draft_key(&detail.item), detail.selected);
-        }
-        d.message = None;
-        d.retry = None;
-        cx.notify();
     }
 }
 
 impl App {
-    pub(super) fn render_discover(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let p = self.palette();
-        if self.discover.configuring {
-            self.render_config(window, p, cx).into_any_element()
-        } else if self.discover.detail.is_some() {
-            self.render_detail(p, cx).into_any_element()
-        } else {
-            if std::mem::take(&mut self.discover.focus_keyword) {
-                let app = cx.weak_entity();
-                let navigation = self.navigation;
-                // Defer from render so the input is mounted before it receives focus.
-                window.defer(cx, move |window, cx| {
-                    let _ = app.update(cx, |app, cx| {
-                        if app.navigation == navigation
-                            && !app.navigation_shortcuts_blocked(window, cx)
-                        {
-                            app.discover.keyword.read(cx).focus_handle(cx).focus(window);
-                        }
-                    });
-                });
-            }
-            self.render_search(window, p, cx).into_any_element()
-        }
-    }
-
-    fn render_search(&mut self, window: &Window, p: Palette, cx: &mut Context<Self>) -> Div {
-        let enabled = self.discover_available();
-        let d = &self.discover;
-        let header = column()
-            .gap_3()
-            .flex_shrink_0()
-            .child(heading("发现", p))
-            .child(
-                row()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&d.keyword).disabled(self.closing)),
-                    )
-                    .child(action(
-                        cx,
-                        p,
-                        "find-search",
-                        "搜索",
-                        true,
-                        enabled,
-                        |app, _, cx| app.search_input(cx),
-                    )),
-            )
-            .child(
-                row()
-                    .children(
-                        [
-                            SearchCategory::Video,
-                            SearchCategory::Bangumi,
-                            SearchCategory::Film,
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, category)| {
-                            action(
-                                cx,
-                                p,
-                                ("find-category", index),
-                                category_label(category),
-                                d.category == category,
-                                enabled,
-                                move |app, _, cx| match category {
-                                    SearchCategory::Video => {
-                                        app.discover.category = category;
-                                        app.discover.section = None;
-                                        app.discover.open_filter = None;
-                                        let value = app.discover.keyword.read(cx).value();
-                                        if value.trim().is_empty() || is_content(value.trim()) {
-                                            app.discover.results = None;
-                                            app.discover.listing = None;
-                                            app.discover.message = None;
-                                            app.discover.retry = None;
-                                        }
-                                        app.apply_search_options(cx);
-                                    }
-                                    SearchCategory::Bangumi => app.browse_section(
-                                        app.discover
-                                            .section
-                                            .filter(|s| s.category() == category)
-                                            .unwrap_or(PgcSection::Anime),
-                                        cx,
-                                    ),
-                                    SearchCategory::Film => app.browse_section(
-                                        app.discover
-                                            .section
-                                            .filter(|s| s.category() == category)
-                                            .unwrap_or(PgcSection::Film),
-                                        cx,
-                                    ),
-                                    SearchCategory::All => {}
-                                },
-                            )
-                        }),
-                    )
-                    .child(action(
-                        cx,
-                        p,
-                        "find-filters",
-                        if d.show_filters {
-                            "收起筛选"
-                        } else {
-                            "筛选与排序"
-                        },
-                        false,
-                        enabled,
-                        |app, _, cx| {
-                            app.discover.show_filters = !app.discover.show_filters;
-                            cx.notify();
-                        },
-                    ))
-                    .child(action(
-                        cx,
-                        p,
-                        "find-bulk",
-                        if d.bulk {
-                            "退出多选"
-                        } else {
-                            "批量下载"
-                        },
-                        d.bulk,
-                        enabled,
-                        |app, _, cx| {
-                            let d = &mut app.discover;
-                            d.bulk = !d.bulk;
-                            if !d.bulk {
-                                d.selected.clear();
-                            }
-                            cx.notify();
-                        },
-                    )),
-            );
-        let footer = self.search_footer(p, cx);
-        let status = self.discover_status(p, cx);
-        let options = self.search_options(p, cx);
-        let urls = self
-            .discover
-            .results
-            .iter()
-            .flat_map(|r| &r.pages)
-            .flat_map(|page| &page.items)
-            .map(|candidate| candidate.cover.clone())
-            .collect::<Vec<_>>();
-        let images = urls
-            .into_iter()
-            .map(|url| url.and_then(|url| self.cover(&url)))
-            .collect::<Vec<_>>();
-        let d = &self.discover;
-        let results = self.render_results(window, images, p, cx);
-        column()
-            .flex_1()
-            .min_h_0()
-            .gap_3()
-            .child(header)
-            .child(status)
-            .child(scroll(
-                "find-results",
-                &d.results_scroll,
-                column()
-                    .gap_3()
-                    .child(options)
-                    .when(d.results.is_none() && !self.pending, |column| {
-                        column.child(self.home_summary(p, cx))
-                    })
-                    .child(results),
-                p,
-            ))
-            .child(footer)
-    }
-
-    /// Downloader-first landing panel: the queue state a downloader opens to, plus the way in.
-    fn home_summary(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let [active, failed, completed] = queue_counts(&self.snapshot);
-        let ready = self.ready;
-        panel(p)
-            .child(heading("下载", p))
-            .child(
-                row().children(
-                    [
-                        ("进行中", active, p.text),
-                        ("失败", failed, p.danger),
-                        ("已完成", completed, p.muted),
-                    ]
-                    .map(|(label, count, color)| {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_lg().text_color(color).child(count.to_string()))
-                            .child(muted(label, p))
-                    }),
-                ),
-            )
-            .child(muted(
-                if !ready {
-                    "下载服务尚未就绪。"
-                } else if active + failed + completed == 0 {
-                    "队列为空。粘贴链接或搜索后选择分 P、剧集开始下载。"
-                } else {
-                    "失败任务可在下载页重试或更换账号。"
-                },
-                p,
-            ))
-            .child(action(
-                cx,
-                p,
-                "home-open-queue",
-                "打开下载队列",
-                true,
-                true,
-                |app, _, cx| app.navigate(Page::Downloads, cx),
-            ))
-    }
-
-    fn search_options(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        const ANIME: &[(PgcSection, &str)] = &[
-            (PgcSection::Anime, "番剧"),
-            (PgcSection::ChineseAnimation, "国创"),
-        ];
-        const FILM: &[(PgcSection, &str)] = &[
-            (PgcSection::Film, "电影"),
-            (PgcSection::Tv, "电视剧"),
-            (PgcSection::Documentary, "纪录片"),
-            (PgcSection::Variety, "综艺"),
-        ];
-        let d = &self.discover;
-        let enabled = self.discover_available();
-        let mut options = column().gap_2();
-        if d.category == SearchCategory::Video {
-            if !d.show_filters {
-                return options;
-            }
-            options = options
-                .child(
-                    row().child(muted("分区", p)).children(
-                        std::iter::once((None, "全部分区"))
-                            .chain(
-                                SearchFilter::video_channels()
-                                    .iter()
-                                    .map(|&(id, name)| (Some(id), name)),
-                            )
-                            .enumerate()
-                            .map(|(index, (id, name))| {
-                                action(
-                                    cx,
-                                    p,
-                                    ("find-channel", index),
-                                    name,
-                                    d.channel == id,
-                                    enabled,
-                                    move |app, _, cx| {
-                                        app.discover.channel = id;
-                                        app.apply_search_options(cx);
-                                    },
-                                )
-                            }),
-                    ),
-                )
-                .child(
-                    row().child(muted("排序", p)).children(
-                        SearchSort::available_for(d.category)
-                            .iter()
-                            .copied()
-                            .enumerate()
-                            .map(|(index, sort)| {
-                                action(
-                                    cx,
-                                    p,
-                                    ("find-sort", index),
-                                    sort_label(sort),
-                                    d.sort == sort,
-                                    enabled,
-                                    move |app, _, cx| {
-                                        app.discover.sort = sort;
-                                        app.apply_search_options(cx);
-                                    },
-                                )
-                            }),
-                    ),
-                );
-            return options;
-        }
-        let sections = if d.category == SearchCategory::Bangumi {
-            ANIME
-        } else {
-            FILM
-        };
-        options = options.child(row().children(sections.iter().copied().enumerate().map(
-            |(index, (section, label))| {
-                action(
-                    cx,
-                    p,
-                    ("find-section", index),
-                    label,
-                    d.section == Some(section),
-                    enabled,
-                    move |app, _, cx| app.browse_section(section, cx),
-                )
-            },
-        )));
-        if !d.show_filters {
-            return options;
-        }
-        let Some(section) = d.section else {
-            return options;
-        };
-        let Some(conditions) = d.conditions.get(&section) else {
-            return options;
-        };
-        let query = d.browse_history.get(&section);
-        let active_order = query.and_then(|q| q.order);
-        let direction = query.map_or(0, |q| q.sort);
-        options = options.child(
-            row()
-                .child(muted("排序", p))
-                .children(
-                    conditions
-                        .orders
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(index, order)| {
-                            let id = order.id;
-                            let first = order.sorts.first().copied()?;
-                            let keep_direction = order.sorts.contains(&direction);
-                            Some(action(
-                                cx,
-                                p,
-                                ("browse-order", index),
-                                order.label.clone(),
-                                active_order == Some(id),
-                                enabled,
-                                move |app, _, cx| {
-                                    app.browse_query(
-                                        |query| {
-                                            query.order = Some(id);
-                                            if !keep_direction {
-                                                query.sort = first;
-                                            }
-                                        },
-                                        cx,
-                                    );
-                                },
-                            ))
-                        }),
-                )
-                .when(
-                    conditions
-                        .orders
-                        .iter()
-                        .any(|order| active_order == Some(order.id) && order.sorts.len() > 1),
-                    |el| {
-                        el.child(action(
-                            cx,
-                            p,
-                            "browse-direction",
-                            if direction == 0 { "降序" } else { "升序" },
-                            false,
-                            enabled,
-                            |app, _, cx| {
-                                app.browse_query(|query| query.sort = 1 - query.sort, cx);
-                            },
-                        ))
-                    },
-                ),
-        );
-        options = options.child(row().children(conditions.filters.iter().enumerate().map(
-            |(index, group)| {
-                let value = query.and_then(|q| q.filters.get(&group.field));
-                let choice = value
-                    .and_then(|value| group.choices.iter().find(|c| &c.value == value))
-                    .map_or("全部", |c| c.label.as_str());
-                action(
-                    cx,
-                    p,
-                    ("browse-filter", index),
-                    format!("{}：{choice}", group.label),
-                    d.open_filter == Some(index),
-                    enabled,
-                    move |app, _, cx| {
-                        let d = &mut app.discover;
-                        d.open_filter = (d.open_filter != Some(index)).then_some(index);
-                        cx.notify();
-                    },
-                )
-            },
-        )));
-        if let Some(group) = d
-            .open_filter
-            .and_then(|index| conditions.filters.get(index))
-        {
-            let field = group.field;
-            let active = query
-                .and_then(|q| q.filters.get(&field))
-                .map_or("-1", String::as_str);
-            options = options.child(panel(p).child(row().children(
-                group.choices.iter().enumerate().map(|(index, choice)| {
-                    let value = choice.value.clone();
-                    action(
-                        cx,
-                        p,
-                        ("browse-choice", index),
-                        choice.label.clone(),
-                        active == value,
-                        enabled,
-                        move |app, _, cx| {
-                            app.discover.open_filter = None;
-                            app.browse_query(
-                                |query| {
-                                    if value == "-1" {
-                                        query.filters.remove(&field);
-                                    } else {
-                                        query.filters.insert(field, value.clone());
-                                    }
-                                },
-                                cx,
-                            );
-                        },
-                    )
-                }),
-            )));
-        }
-        options
-    }
-
-    fn render_results(
-        &self,
-        window: &Window,
-        images: Vec<Option<Arc<RenderImage>>>,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let d = &self.discover;
-        let Some(results) = &d.results else {
-            return panel(p).child(muted(
-                if self.pending {
-                    "正在获取内容…"
-                } else {
-                    "搜索关键词，粘贴链接，或选择番剧、影视分区开始浏览。"
-                },
-                p,
-            ));
-        };
-        let candidates = results.pages.iter().flat_map(|page| &page.items);
-        if candidates.clone().next().is_none() {
-            return panel(p).child(muted(
-                if self.pending {
-                    "正在更新结果…"
-                } else {
-                    "没有找到相关内容。"
-                },
-                p,
-            ));
-        }
-        let enabled = self.discover_available();
-        let available = (f32::from(window.viewport_size().width) - 260.).max(320.);
-        let columns = ((available / 215.) as usize).clamp(1, 5);
-        let card_width = ((available - (columns - 1) as f32 * 12.) / columns as f32).min(320.);
-        row()
-            .items_start()
-            .gap_3()
-            .children(candidates.zip(images).map(|(item, cover)| {
-                let key = reference_input(&item.reference);
-                let reference = item.reference.clone();
-                let category = item.category;
-                let selected = d.selected.iter().any(|(r, _)| *r == reference);
-                let mut meta = format!(
-                    "{} · {}",
-                    category_label(category),
-                    duration(item.duration_ms)
-                );
-                if let Some(plays) = item.plays {
-                    meta.push_str(&format!(" · 播放 {}", compact_count(plays)));
-                }
-                if let Some(danmaku) = item.danmaku {
-                    meta.push_str(&format!(" · 弹幕 {}", compact_count(danmaku)));
-                }
-                if let Some(age) = item.published_at.and_then(published) {
-                    meta.push_str(&format!(" · {age}"));
-                }
-                let card = panel(p)
-                    .w(px(card_width))
-                    .gap_2()
-                    .child(cover_image(cover, p).w_full().h(px(112.)))
-                    .child(div().font_semibold().child(item.title.clone()))
-                    .when_some(item.author.clone(), |el, author| el.child(muted(author, p)))
-                    .child(muted(meta, p))
-                    .when(d.bulk, |el| {
-                        el.child(muted(if selected { "已选择" } else { "未选择" }, p))
-                    })
-                    .when(selected, |el| el.bg(p.tint).border_color(p.accent));
-                card.id(SharedString::from(format!("candidate-{key}")))
-                    .when(enabled, |el| {
-                        el.focusable()
-                            .tab_stop(true)
-                            .cursor_pointer()
-                            .hover(move |el| el.border_color(p.accent))
-                            .focus(move |el| el.border_color(p.accent))
-                            .on_click(cx.listener(move |app, _, _, cx| {
-                                let d = &mut app.discover;
-                                if d.bulk {
-                                    if let Some(index) =
-                                        d.selected.iter().position(|(r, _)| *r == reference)
-                                    {
-                                        d.selected.remove(index);
-                                    } else {
-                                        d.selected.push((reference.clone(), category));
-                                    }
-                                    cx.notify();
-                                } else {
-                                    app.discover_read(
-                                        ReadRequest::Detail {
-                                            input: key.clone(),
-                                            category: Some(category),
-                                        },
-                                        cx,
-                                    );
-                                }
-                            }))
-                    })
-            }))
-    }
-
-    fn search_footer(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let d = &self.discover;
-        let enabled = self.discover_available();
-        let mut footer = row().flex_shrink_0();
-        if let Some(listing) = &d.listing {
-            let current = listing.page();
-            let can_next = d
-                .results
-                .as_ref()
-                .is_some_and(|r| r.pages.iter().any(|p| p.has_more))
-                && current < 1000;
-            let last = d
-                .last_page()
-                .map_or_else(|| "未知".to_owned(), |n| n.to_string());
-            footer = footer
-                .child(action(
-                    cx,
-                    p,
-                    "find-previous",
-                    "上一页",
-                    false,
-                    enabled && current > 1,
-                    move |app, _, cx| app.navigate_page(current - 1, cx),
-                ))
-                .child(muted(format!("第 {current} 页 / 共 {last} 页"), p))
-                .child(action(
-                    cx,
-                    p,
-                    "find-next",
-                    "下一页",
-                    false,
-                    enabled && can_next,
-                    move |app, _, cx| app.navigate_page(current + 1, cx),
-                ))
-                .child(
-                    div()
-                        .w(px(60.))
-                        .child(Input::new(&d.page_number).disabled(!enabled)),
-                )
-                .child(action(
-                    cx,
-                    p,
-                    "find-jump",
-                    "跳转",
-                    false,
-                    enabled,
-                    |app, _, cx| app.jump_page(cx),
-                ));
-        }
-        if d.bulk {
-            let count = d.selected.len();
-            footer = footer.child(action(
-                cx,
-                p,
-                "find-prepare-bulk",
-                format!("配置下载 · {count} 项"),
-                true,
-                enabled && count > 0,
-                |app, _, cx| {
-                    let inputs = app
-                        .discover
-                        .selected
-                        .iter()
-                        .map(|(reference, category)| PrepareInput {
-                            input: reference_input(reference),
-                            parts: None,
-                            category: *category,
-                        })
-                        .collect();
-                    app.prepare(inputs, cx);
-                },
-            ));
-        }
-        footer
-    }
-
-    fn render_detail(&mut self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let enabled = self.discover_available();
-        let url = self
-            .discover
-            .detail
-            .as_ref()
-            .and_then(|d| d.item.cover.clone());
-        let image = url.and_then(|url| self.cover(&url));
-        let d = &self.discover;
-        let Some(detail) = &d.detail else {
-            return div();
-        };
-        let item = &detail.item;
-        let count = detail.selected.len();
-        let summary = panel(p)
-            .flex_row()
-            .gap_4()
-            .child(
-                cover_image(image, p)
-                    .w(px(150.))
-                    .h(px(110.))
-                    .flex_shrink_0(),
-            )
-            .child(
-                column()
-                    .gap_2()
-                    .child(heading(item.title.clone(), p))
-                    .child(muted(
-                        format!(
-                            "{} · {} · {}",
-                            category_label(detail.category),
-                            reference_input(&item.reference),
-                            duration(item.duration_ms)
-                        ),
-                        p,
-                    ))
-                    .when_some(item.author.clone(), |el, author| el.child(muted(author, p)))
-                    .when_some(item.description.clone(), |el, text| {
-                        el.child(div().child(text))
-                    }),
-            );
-        let body = column()
-            .gap_3()
-            .child(summary)
-            .when(item.parts.is_empty(), |el| {
-                el.child(panel(p).child(muted("此内容暂无可下载分集。", p)))
-            })
-            .when(!item.parts.is_empty(), |el| {
-                el.child(
-                    panel(p)
-                        .child(
-                            row()
-                                .child("分集")
-                                .child(muted(format!("已选 {count} / {}", item.parts.len()), p))
-                                .child(action(
-                                    cx,
-                                    p,
-                                    "detail-all",
-                                    "全选",
-                                    false,
-                                    enabled,
-                                    |app, _, cx| {
-                                        if let Some(detail) = &mut app.discover.detail {
-                                            detail.selected = detail
-                                                .item
-                                                .parts
-                                                .iter()
-                                                .map(|p| p.reference.clone())
-                                                .collect();
-                                        }
-                                        cx.notify();
-                                    },
-                                ))
-                                .child(action(
-                                    cx,
-                                    p,
-                                    "detail-none",
-                                    "清空",
-                                    false,
-                                    enabled && count > 0,
-                                    |app, _, cx| {
-                                        if let Some(detail) = &mut app.discover.detail {
-                                            detail.selected.clear();
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                        )
-                        .child(row().children(item.parts.iter().enumerate().map(
-                            |(index, part)| {
-                                let selected = detail.selected.contains(&part.reference);
-                                let reference = part.reference.clone();
-                                let label = part_caption(part);
-                                action(
-                                    cx,
-                                    p,
-                                    ("detail-part", index),
-                                    marked(&label, selected),
-                                    selected,
-                                    enabled,
-                                    move |app, _, cx| {
-                                        if let Some(detail) = &mut app.discover.detail {
-                                            toggle(&mut detail.selected, &reference);
-                                        }
-                                        cx.notify();
-                                    },
-                                )
-                            },
-                        ))),
-                )
-            });
-        let single = item.parts.len() == 1;
-        column()
-            .flex_1()
-            .min_h_0()
-            .gap_3()
-            .child(row().flex_shrink_0().child(action(
-                cx,
-                p,
-                "detail-back",
-                "返回搜索",
-                false,
-                enabled,
-                |app, _, cx| app.back_from_detail(cx),
-            )))
-            .child(self.discover_status(p, cx))
-            .child(scroll("detail-scroll", &d.detail_scroll, body, p))
-            .child(row().flex_shrink_0().child(action(
-                cx,
-                p,
-                "detail-prepare",
-                if single {
-                    "下载".to_owned()
-                } else {
-                    format!("配置下载 · {count} 项")
-                },
-                true,
-                enabled && (count > 0 || single),
-                |app, _, cx| {
-                    if let Some(detail) = &app.discover.detail {
-                        let parts = detail
-                            .item
-                            .parts
-                            .iter()
-                            .filter(|p| {
-                                detail.item.parts.len() == 1
-                                    || detail.selected.contains(&p.reference)
-                            })
-                            .map(|p| p.reference.clone())
-                            .collect();
-                        app.prepare(
-                            vec![PrepareInput {
-                                input: reference_input(&detail.item.reference),
-                                parts: Some(parts),
-                                category: detail.category,
-                            }],
-                            cx,
-                        );
-                    }
-                },
-            )))
-    }
-
-    fn render_config(&self, window: &Window, p: Palette, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_config(&self, window: &Window, p: Palette, cx: &mut Context<Self>) -> Div {
         let d = &self.discover;
         let Some(config) = &d.config else {
             return div();
@@ -2298,7 +1224,7 @@ impl App {
                         "取消",
                         false,
                         enabled,
-                        |app, _, cx| app.back_from_config(cx),
+                        |app, _, cx| app.open_downloads(cx),
                     ))
                     .child(action(
                         cx,
@@ -2588,7 +1514,7 @@ impl App {
         .detach();
     }
 
-    fn discover_status(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    pub(super) fn discover_status(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let enabled = self.discover_available();
         let d = &self.discover;
         row()
@@ -2611,9 +1537,6 @@ impl App {
                 self.pending && (d.request.is_some() || d.submitting || d.cancelled),
                 |el| {
                     let label = match &d.request {
-                        Some(ReadRequest::List(_)) | Some(ReadRequest::Conditions(_)) => {
-                            "正在获取内容…"
-                        }
                         Some(ReadRequest::Detail { .. }) => "正在加载详情…",
                         Some(ReadRequest::Prepare { .. }) => "正在检查可用画质…",
                         None => "正在处理…",
@@ -2707,29 +1630,6 @@ fn scroll(id: &'static str, handle: &ScrollHandle, child: Div, p: Palette) -> Di
         .child(Scrollbar::vertical(handle))
 }
 
-fn cover_image(image: Option<Arc<RenderImage>>, p: Palette) -> Div {
-    div()
-        .rounded_md()
-        .bg(p.tint)
-        .overflow_hidden()
-        .when_some(image, |el, image| {
-            el.child(img(image).size_full().object_fit(ObjectFit::Cover))
-        })
-}
-
-fn is_content(input: &str) -> bool {
-    let lower = input.to_ascii_lowercase();
-    lower.contains("://")
-        || lower.starts_with("www.bilibili.com/")
-        || lower.starts_with("b23.tv/")
-        || ["av", "ss", "ep"].iter().any(|prefix| {
-            lower
-                .strip_prefix(*prefix)
-                .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
-        })
-        || (input.starts_with("BV") && !input.contains(char::is_whitespace))
-}
-
 fn reference_input(reference: &ContentRef) -> String {
     match reference {
         ContentRef::Video(id) => format!("av{id}"),
@@ -2744,17 +1644,6 @@ fn category_label(category: SearchCategory) -> &'static str {
         SearchCategory::Video => "视频",
         SearchCategory::Bangumi => "番剧",
         SearchCategory::Film => "影视",
-    }
-}
-
-fn sort_label(sort: SearchSort) -> &'static str {
-    match sort {
-        SearchSort::Relevance => "综合排序",
-        SearchSort::Views => "最多播放",
-        SearchSort::Newest => "最新发布",
-        SearchSort::Danmaku => "最多弹幕",
-        SearchSort::Favorites => "最多收藏",
-        SearchSort::Comments => "最多评论",
     }
 }
 
@@ -2776,29 +1665,6 @@ fn duration(ms: Option<u64>) -> String {
         Some(s) => format!("{}:{:02}", s / 60, s % 60),
         None => "时长未知".to_owned(),
     }
-}
-
-fn compact_count(n: u64) -> String {
-    if n >= 100_000_000 {
-        format!("{:.1} 亿", n as f64 / 100_000_000.)
-    } else if n >= 10_000 {
-        format!("{:.1} 万", n as f64 / 10_000.)
-    } else {
-        n.to_string()
-    }
-}
-
-fn published(epoch: u64) -> Option<String> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    let days = now.checked_sub(epoch)? / 86400;
-    Some(if days == 0 {
-        "今天".to_owned()
-    } else {
-        format!("{days} 天前")
-    })
 }
 
 fn part_title(video: &str, part: &str) -> String {
@@ -2845,7 +1711,7 @@ fn rate_value(value: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bili_core::{Aid, Cid, RepresentationKey};
+    use bili_core::{Aid, Cid, MediaItem, RepresentationKey};
 
     #[test]
     fn rate_units_convert_to_optional_bytes_per_second() {

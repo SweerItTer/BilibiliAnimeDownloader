@@ -60,7 +60,7 @@ pub enum BackgroundScope {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum StartPage {
-    Discover,
+    #[serde(rename = "Queue", alias = "Discover")]
     Queue,
 }
 
@@ -142,7 +142,7 @@ impl Default for GuiPrefs {
             reduced_motion: false,
             compact: false,
             ui_scale: 1.0,
-            start_page: StartPage::Discover,
+            start_page: StartPage::Queue,
             check_clipboard: false,
             list_collapsed: true,
             expanded: BTreeMap::new(),
@@ -435,6 +435,9 @@ mod tests {
     #[test]
     fn queue_preferences_default_and_round_trip() {
         let older: GuiPrefs = serde_json::from_str("{}").unwrap();
+        assert_eq!(older.start_page, StartPage::Queue);
+        let legacy: GuiPrefs = serde_json::from_str(r#"{"start_page":"Discover"}"#).unwrap();
+        assert_eq!(legacy.start_page, StartPage::Queue);
         assert!(!older.check_clipboard);
         assert!(older.list_collapsed);
         assert!(older.expanded.is_empty());

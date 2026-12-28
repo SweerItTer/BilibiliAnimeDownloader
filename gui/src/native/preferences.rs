@@ -5,8 +5,7 @@ use super::{
 use crate::{
     backend::{Operation, Outcome},
     prefs::{
-        sanitize_download_rate, AppearanceMode, BackgroundScope, GuiPrefs, StartPage,
-        UpdateChannel, THEMES,
+        sanitize_download_rate, AppearanceMode, BackgroundScope, GuiPrefs, UpdateChannel, THEMES,
     },
     update::{self, Status},
 };
@@ -837,23 +836,6 @@ impl App {
     fn render_layout(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
         let scale = self.settings.scale.unwrap_or(self.prefs.ui_scale);
-        let mut startup = row().child(label("启动页面"));
-        for (index, (page, text)) in [(StartPage::Discover, "发现"), (StartPage::Queue, "下载")]
-            .into_iter()
-            .enumerate()
-        {
-            startup = startup.child(self.preference_button(
-                ("start-page", index),
-                text,
-                self.prefs.start_page == page,
-                true,
-                cx,
-                move |app, _, cx| {
-                    app.prefs.start_page = page;
-                    app.persist(cx);
-                },
-            ));
-        }
         card(p)
             .child(heading("界面与动效", p))
             .child(row().child(self.toggle(
@@ -892,7 +874,6 @@ impl App {
                     app.persist(cx);
                 },
             )))
-            .child(startup)
             .child(row().child(self.toggle(
                 "confirm-close",
                 "关闭窗口前先确认",

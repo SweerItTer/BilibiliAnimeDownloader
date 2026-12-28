@@ -1,9 +1,7 @@
 //! Bounded native-shell adapter. Core owns all network and durable job behavior.
 //! The host retains this worker and joins it before dropping its Tokio runtime.
 use bili_core::{auth::QrStatus, *};
-use std::{
-    collections::HashSet, future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration,
-};
+use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 use tokio::{
     runtime::Handle,
     sync::{mpsc, watch, Notify},
@@ -35,7 +33,6 @@ pub struct AdmissionRequest {
 }
 
 pub enum Operation {
-    Search(SearchQuery),
     Resolve(String),
     Enqueue {
         selections: Vec<AdmissionRequest>,
@@ -62,8 +59,6 @@ pub enum Operation {
         path: PathBuf,
         select: bool,
     },
-    BrowseConditions(PgcSection),
-    Browse(BrowseQuery),
     Login {
         remember: bool,
         activate: bool,
@@ -78,12 +73,10 @@ pub enum Command {
     Run(Operation),
     Cancel,
     Control(JobId, JobAction),
-    Cover(String),
     RetryInit,
 }
 
 pub enum Outcome {
-    Search(CandidatePage),
     Detail(MediaItem),
     Enqueued {
         receipts: Vec<AdmissionReceipt>,
@@ -99,7 +92,6 @@ pub enum Outcome {
     Removed(RemovalReport),
     Retargeted(JobId),
     Revealed,
-    BrowseConditions(BrowseConditions),
     Auth(AuthSnapshot),
     ProfileAdded {
         auth: AuthSnapshot,
@@ -114,32 +106,19 @@ pub enum Event {
     Finished(Result<Outcome>),
     Login(AuthSnapshot),
     Controlled(JobId, Result<()>),
-    Cover {
-        url: String,
-        image: Option<image::RgbaImage>,
-    },
-    /// Read-only decoration was preempted, rather than failing to load.
-    CoverDeferred {
-        url: String,
-    },
     Stopped(Result<ShutdownReport>),
 }
 
 pub struct Bridge {
     commands: mpsc::Sender<Command>,
-    covers: mpsc::Sender<String>,
     pub events: mpsc::Receiver<Event>,
     pub snapshots: watch::Receiver<Arc<QueueSnapshot>>,
     pub(crate) changed: Arc<Notify>,
     shutdown: watch::Sender<bool>,
 }
 
-const COVER_CONCURRENCY: usize = 2;
-const COVER_QUEUE: usize = 16;
-
 struct SessionIo {
     commands: mpsc::Receiver<Command>,
-    covers: mpsc::Receiver<String>,
     events: mpsc::Sender<Event>,
     snapshots: watch::Sender<Arc<QueueSnapshot>>,
     stop: watch::Receiver<bool>,
@@ -164,7 +143,6 @@ impl Owner {
 impl Bridge {
     fn channel_pair() -> (Self, SessionIo) {
         let (commands, receiver) = mpsc::channel(16);
-        let (covers, cover_requests) = mpsc::channel(COVER_QUEUE);
         let (events_tx, events) = mpsc::channel(32);
         let (snapshots_tx, snapshots) = watch::channel(Arc::new(QueueSnapshot::default()));
         let (shutdown, stop) = watch::channel(false);
@@ -172,7 +150,6 @@ impl Bridge {
         (
             Self {
                 commands,
-                covers,
                 events,
                 snapshots,
                 changed: changed.clone(),
@@ -180,7 +157,6 @@ impl Bridge {
             },
             SessionIo {
                 commands: receiver,
-                covers: cover_requests,
                 events: events_tx,
                 snapshots: snapshots_tx,
                 stop,
@@ -196,14 +172,6 @@ impl Bridge {
     }
 
     pub fn send(&self, command: Command) -> std::result::Result<(), &'static str> {
-        if let Command::Cover(url) = command {
-            // Decoration cannot fill the command lane or reserve unbounded
-            // connection waiters. Rejected covers may be requested next frame.
-            return self.covers.try_send(url).map_err(|error| match error {
-                mpsc::error::TrySendError::Full(_) => "封面队列已满，稍后重试。",
-                mpsc::error::TrySendError::Closed(_) => "后台已停止，请关闭并重新打开应用。",
-            });
-        }
         self.commands
             .try_send(command)
             .map_err(|error| match error {
@@ -348,7 +316,6 @@ trait Session: Clone + Send + 'static {
         changed: Arc<Notify>,
     ) -> SessionFuture<Result<Outcome>>;
     fn control(self, id: JobId, action: JobAction) -> SessionFuture<(JobId, Result<()>)>;
-    fn cover(self, url: String) -> SessionFuture<(String, Option<image::RgbaImage>)>;
 }
 
 impl Session for Core {
@@ -363,15 +330,6 @@ impl Session for Core {
     }
     fn control(self, id: JobId, action: JobAction) -> SessionFuture<(JobId, Result<()>)> {
         Box::pin(async move { (id, Core::control(&self, id, action).await) })
-    }
-    fn cover(self, url: String) -> SessionFuture<(String, Option<image::RgbaImage>)> {
-        Box::pin(async move {
-            let image = Core::cover(&self, CoverRequest { url: url.clone() })
-                .await
-                .ok()
-                .and_then(decode_cover);
-            (url, image)
-        })
     }
 }
 
@@ -400,11 +358,9 @@ async fn serve_session<S: Session>(
     }
     let mut foreground = JoinSet::new();
     let mut controls = JoinSet::new();
-    let mut covers = JoinSet::new();
-    let mut active_covers = HashSet::new();
     let mut cancellation: Option<watch::Sender<bool>> = None;
     let mut worker_error = None;
-    'session: loop {
+    loop {
         tokio::select! {
             biased;
             _ = wait_cancel(&mut io.stop) => break,
@@ -428,19 +384,9 @@ async fn serve_session<S: Session>(
             }
             command = io.commands.recv() => match command {
                 Some(Command::Run(operation)) if foreground.is_empty() => {
-                    // Release both running requests and semaphore waiters before
-                    // foreground discovery, and discard the preceding page's
-                    // queued decoration without poisoning its cache entries.
-                    covers.abort_all();
-                    while covers.join_next().await.is_some() {}
-                    let mut deferred: Vec<_> = active_covers.drain().collect();
-                    while let Ok(url) = io.covers.try_recv() { deferred.push(url); }
                     let (tx, rx) = watch::channel(false);
                     cancellation = Some(tx);
                     foreground.spawn(session.clone().run(operation, rx, io.events.clone(), io.changed.clone()));
-                    for url in deferred {
-                        if !session_emit(&mut io, Event::CoverDeferred { url }).await { break 'session; }
-                    }
                 }
                 Some(Command::Run(_)) => {
                     if !session_emit(&mut io, Event::Finished(Err(CoreError::new(ErrorCode::Busy, "GUI operation already running")))).await { break; }
@@ -455,32 +401,9 @@ async fn serve_session<S: Session>(
                         if !session_emit(&mut io, Event::Controlled(id, Err(CoreError::new(ErrorCode::Busy, "too many GUI controls")))).await { break; }
                     }
                 }
-                Some(Command::Cover(url)) => {
-                    // Bridge::send routes covers into the bounded decoration lane.
-                    if !session_emit(&mut io, Event::CoverDeferred { url }).await { break; }
-                }
                 Some(Command::RetryInit) => {}
                 None => break,
             },
-            result = covers.join_next(), if !covers.is_empty() => {
-                if let Some(Ok((url, image))) = result {
-                    active_covers.remove(&url);
-                    if !session_emit(&mut io, Event::Cover { url, image }).await { break; }
-                } else {
-                    // A decoration panic must not leak pending cache entries or
-                    // grow the active-name set across later pages.
-                    covers.abort_all();
-                    while covers.join_next().await.is_some() {}
-                    for url in active_covers.drain() {
-                        if !session_emit(&mut io, Event::CoverDeferred { url }).await { break 'session; }
-                    }
-                }
-            }
-            Some(url) = io.covers.recv(), if foreground.is_empty() && covers.len() < COVER_CONCURRENCY => {
-                if active_covers.insert(url.clone()) {
-                    covers.spawn(session.clone().cover(url));
-                }
-            }
             changed = jobs.changed() => {
                 if changed.is_err() {
                     worker_error = Some(CoreError::new(ErrorCode::Shutdown, "core snapshot stream closed"));
@@ -492,13 +415,10 @@ async fn serve_session<S: Session>(
         }
     }
     io.commands.close();
-    io.covers.close();
     if let Some(cancel) = cancellation {
         cancel.send_replace(true);
     }
     // Release read-only HTTP resources before waiting for durable acknowledgements.
-    covers.abort_all();
-    while covers.join_next().await.is_some() {}
     // Do not abort state-changing futures: wait for enqueue/control acks, then
     // let core pause, checkpoint and join its owned transfer/remux workers.
     while foreground.join_next().await.is_some() {}
@@ -514,11 +434,6 @@ async fn execute(
     changed: Arc<Notify>,
 ) -> Result<Outcome> {
     match operation {
-        Operation::Search(query) => tokio::select! {
-            biased;
-            _ = wait_cancel(&mut cancel) => Err(cancelled()),
-            result = core.search(query) => result.map(Outcome::Search),
-        },
         Operation::Resolve(input) => tokio::select! {
             biased;
             _ = wait_cancel(&mut cancel) => Err(cancelled()),
@@ -582,16 +497,6 @@ async fn execute(
                 .map_err(|_| CoreError::new(ErrorCode::Filesystem, "open output location"))?
                 .map(|_| Outcome::Revealed)
         }
-        Operation::BrowseConditions(section) => {
-            cancellable(&mut cancel, core.browse_conditions(section))
-                .await
-                .map(Outcome::BrowseConditions)
-        }
-        Operation::Browse(query) => tokio::select! {
-            biased;
-            _ = wait_cancel(&mut cancel) => Err(cancelled()),
-            result = core.browse(query) => result.map(Outcome::Search),
-        },
         Operation::Enqueue {
             selections,
             output_dir,
@@ -676,6 +581,7 @@ async fn execute(
     }
 }
 
+#[cfg(test)]
 async fn cancellable<T>(
     cancel: &mut watch::Receiver<bool>,
     request: impl Future<Output = Result<T>>,
@@ -764,11 +670,6 @@ fn completed_qr(snapshot: &AuthSnapshot) -> bool {
     snapshot.logged_in
         && snapshot.qr_status == Some(QrStatus::Complete)
         && snapshot.login_profile.is_some()
-}
-
-fn decode_cover(bytes: CoverBytes) -> Option<image::RgbaImage> {
-    let image = image::load_from_memory(&bytes.bytes).ok()?;
-    Some(image.thumbnail(480, 480).into_rgba8())
 }
 
 /// Core invokes this host adapter only with its verified exact owned allowlist.
@@ -977,23 +878,15 @@ pub fn error_hint(error: &CoreError) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::Semaphore;
 
     #[derive(Clone)]
     struct FixtureSession {
         started: mpsc::Sender<&'static str>,
         release: Arc<Semaphore>,
-        active: Arc<AtomicUsize>,
-        peak: Arc<AtomicUsize>,
         admitted: Arc<AtomicBool>,
         controlled: Arc<AtomicBool>,
-    }
-    struct ActiveCover(Arc<AtomicUsize>);
-    impl Drop for ActiveCover {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::SeqCst);
-        }
     }
     impl Session for FixtureSession {
         fn run(
@@ -1018,16 +911,8 @@ mod tests {
                 }
                 cancellable(&mut cancel, async move {
                     self.release.acquire().await.unwrap().forget();
-                    match operation {
-                        Operation::BrowseConditions(section) => {
-                            Ok(Outcome::BrowseConditions(BrowseConditions {
-                                section,
-                                filters: vec![],
-                                orders: vec![],
-                            }))
-                        }
-                        _ => Ok(Outcome::Search(CandidatePage { pages: vec![] })),
-                    }
+                    let _ = operation;
+                    Ok(Outcome::Revealed)
                 })
                 .await
             })
@@ -1040,16 +925,6 @@ mod tests {
                 (id, Ok(()))
             })
         }
-        fn cover(self, url: String) -> SessionFuture<(String, Option<image::RgbaImage>)> {
-            Box::pin(async move {
-                let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-                self.peak.fetch_max(active, Ordering::SeqCst);
-                let _owned = ActiveCover(self.active.clone());
-                self.started.send("cover").await.unwrap();
-                std::future::pending::<()>().await;
-                (url, None)
-            })
-        }
     }
     fn fixture() -> (FixtureSession, mpsc::Receiver<&'static str>) {
         let (started, receiver) = mpsc::channel(32);
@@ -1057,8 +932,6 @@ mod tests {
             FixtureSession {
                 started,
                 release: Arc::new(Semaphore::new(0)),
-                active: Arc::new(AtomicUsize::new(0)),
-                peak: Arc::new(AtomicUsize::new(0)),
                 admitted: Arc::new(AtomicBool::new(false)),
                 controlled: Arc::new(AtomicBool::new(false)),
             },
@@ -1077,14 +950,8 @@ mod tests {
             .expect("operation start deadline")
             .unwrap()
     }
-    fn query() -> SearchQuery {
-        SearchQuery {
-            keyword: "offline".into(),
-            category: SearchCategory::Video,
-            page: 1,
-            sort: SearchSort::Relevance,
-            filter: Default::default(),
-        }
+    fn foreground() -> Operation {
+        Operation::ValidateOutput(PathBuf::from("synthetic"))
     }
 
     #[tokio::test]
@@ -1094,9 +961,7 @@ mod tests {
         let (_jobs, jobs) = watch::channel(Arc::new(QueueSnapshot::default()));
         let worker = tokio::spawn(serve_session(session.clone(), io, jobs));
         assert!(matches!(next_event(&mut bridge).await, Event::Ready));
-        bridge
-            .send(Command::Run(Operation::Search(query())))
-            .unwrap();
+        bridge.send(Command::Run(foreground())).unwrap();
         assert_eq!(started(&mut requests).await, "foreground");
         assert!(
             matches!(
@@ -1108,90 +973,8 @@ mod tests {
         session.release.add_permits(1);
         assert!(matches!(
             next_event(&mut bridge).await,
-            Event::Finished(Ok(Outcome::Search(_)))
+            Event::Finished(Ok(Outcome::Revealed))
         ));
-        bridge.shutdown();
-        assert!(tokio::time::timeout(Duration::from_secs(2), worker)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_none());
-    }
-
-    #[tokio::test]
-    async fn cover_flood_is_bounded_and_preempted_before_foreground_work() {
-        let (session, mut requests) = fixture();
-        let (mut bridge, io) = Bridge::channel_pair();
-        let (_jobs, jobs) = watch::channel(Arc::new(QueueSnapshot::default()));
-        let worker = tokio::spawn(serve_session(session.clone(), io, jobs));
-        assert!(matches!(next_event(&mut bridge).await, Event::Ready));
-        for i in 0..COVER_CONCURRENCY {
-            bridge.send(Command::Cover(format!("active:{i}"))).unwrap();
-        }
-        for _ in 0..COVER_CONCURRENCY {
-            assert_eq!(started(&mut requests).await, "cover");
-        }
-        let accepted = (0..100)
-            .filter(|i| bridge.send(Command::Cover(format!("queued:{i}"))).is_ok())
-            .count();
-        assert_eq!(accepted, COVER_QUEUE);
-        bridge
-            .send(Command::Run(Operation::Search(query())))
-            .expect("covers cannot fill foreground command queue");
-        assert_eq!(started(&mut requests).await, "foreground");
-        assert_eq!(
-            session.active.load(Ordering::SeqCst),
-            0,
-            "cover HTTP futures must be dropped before discovery starts"
-        );
-        assert_eq!(session.peak.load(Ordering::SeqCst), COVER_CONCURRENCY);
-        let mut deferred = HashSet::new();
-        for _ in 0..COVER_QUEUE + COVER_CONCURRENCY {
-            let Event::CoverDeferred { url } = next_event(&mut bridge).await else {
-                panic!("preemption must release pending cache entries without a failure");
-            };
-            deferred.insert(url);
-        }
-        assert_eq!(deferred.len(), COVER_QUEUE + COVER_CONCURRENCY);
-        session.release.add_permits(1);
-        assert!(matches!(
-            next_event(&mut bridge).await,
-            Event::Finished(Ok(Outcome::Search(_)))
-        ));
-        bridge.send(Command::Cover("active:0".into())).unwrap();
-        assert_eq!(
-            started(&mut requests).await,
-            "cover",
-            "preempted URL remains requestable"
-        );
-        bridge.shutdown();
-        assert!(tokio::time::timeout(Duration::from_secs(2), worker)
-            .await
-            .unwrap()
-            .unwrap()
-            .is_none());
-        assert_eq!(
-            session.active.load(Ordering::SeqCst),
-            0,
-            "close joins aborted cover work"
-        );
-    }
-
-    #[tokio::test]
-    async fn browse_conditions_can_be_cancelled_while_its_request_is_pending() {
-        let (session, mut requests) = fixture();
-        let (mut bridge, io) = Bridge::channel_pair();
-        let (_jobs, jobs) = watch::channel(Arc::new(QueueSnapshot::default()));
-        let worker = tokio::spawn(serve_session(session, io, jobs));
-        assert!(matches!(next_event(&mut bridge).await, Event::Ready));
-        bridge
-            .send(Command::Run(Operation::BrowseConditions(PgcSection::Anime)))
-            .unwrap();
-        assert_eq!(started(&mut requests).await, "foreground");
-        bridge.send(Command::Cancel).unwrap();
-        assert!(
-            matches!(next_event(&mut bridge).await, Event::Finished(Err(error)) if error.code == ErrorCode::Cancelled)
-        );
         bridge.shutdown();
         assert!(tokio::time::timeout(Duration::from_secs(2), worker)
             .await
