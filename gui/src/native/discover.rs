@@ -969,18 +969,15 @@ impl App {
                 .when(!config.advanced, |el| {
                     let limit = match rate {
                         Some(0.0) => "不限速".to_owned(),
-                        Some(value) => format!("{value} {}", config.rate_unit.label()),
+                        Some(value) => format!("限速 {} {}", value, config.rate_unit.label()),
                         None => "限速无效".to_owned(),
                     };
-                    let path = if path_ok {
-                        directory.as_ref()
-                    } else {
-                        "未设置有效路径"
-                    };
+                    // The output directory lives in the main window's status bar (v2 design), not here.
                     el.child(
-                        muted(format!("{limit} · 目录 {path}"), p)
+                        muted(limit, p)
                             .min_w_0()
                             .flex_1()
+                            .whitespace_nowrap()
                             .text_right()
                             .text_ellipsis(),
                     )

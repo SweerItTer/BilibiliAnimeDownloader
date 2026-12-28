@@ -631,12 +631,6 @@ impl Render for App {
         let rail_width = if narrow { 144. } else { 192. };
         let rail = self.settings.background(&self.prefs, cx);
         let has_background = rail.is_some();
-        let account = self
-            .auth
-            .as_ref()
-            .and_then(|auth| auth.account.as_ref())
-            .map_or("访客", |account| account.name.as_str())
-            .to_owned();
         let mut nav = div()
             .id("navigation")
             .flex()
@@ -656,8 +650,8 @@ impl Render for App {
             ("downloads", "下载", Page::Downloads),
             ("settings", "设置", Page::Settings),
         ] {
-            let selected =
-                self.page == page || (page == Page::Settings && self.page == Page::About);
+            let selected = self.page == page
+                || (page == Page::Settings && matches!(self.page, Page::About | Page::Account));
             nav = nav.child(
                 div()
                     .id(id)
@@ -676,10 +670,6 @@ impl Render for App {
                     .on_click(cx.listener(move |app, _, _, cx| app.navigate(page, cx))),
             );
         }
-        nav = nav.child(div().flex_1()).child(
-            button("account", account, p, self.page == Page::Account)
-                .on_click(cx.listener(|app, _, _, cx| app.open_account(None, cx))),
-        );
         let title = div()
             .h(px(32.))
             .flex_shrink_0()

@@ -17,7 +17,10 @@ use gpui::{
     div, img, prelude::*, px, relative, AnyElement, Context, Div, ElementId, Entity, ObjectFit,
     PathPromptOptions, RenderImage, SharedString, Window,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::{
+    input::{Input, InputState},
+    switch::Switch,
+};
 use image::{imageops, RgbaImage};
 use std::{
     path::{Path, PathBuf},
@@ -337,6 +340,41 @@ impl App {
         )
     }
 
+    fn preference_switch(
+        &self,
+        id: &'static str,
+        text: &'static str,
+        checked: bool,
+        cx: &mut Context<Self>,
+        change: fn(&mut Self, bool),
+    ) -> impl IntoElement {
+        let p = self.palette();
+        let update = move |app: &mut Self, checked, cx: &mut Context<Self>| {
+            change(app, checked);
+            app.persist(cx);
+        };
+        div()
+            .id((id, 0usize))
+            .focusable()
+            .tab_stop(true)
+            .rounded(px(4.))
+            .border_1()
+            .border_color(gpui::rgba(0))
+            .focus(move |el| el.border_color(p.accent))
+            // Switch handles pointer input; the focusable wrapper supplies Enter and Space.
+            .on_click(cx.listener(move |app, click, _, cx| {
+                if matches!(click, gpui::ClickEvent::Keyboard(_)) {
+                    update(app, !checked, cx);
+                }
+            }))
+            .child(
+                Switch::new(id)
+                    .label(text)
+                    .checked(checked)
+                    .on_click(cx.listener(move |app, checked, _, cx| update(app, *checked, cx))),
+            )
+    }
+
     fn setting_value(
         &self,
         id: &'static str,
@@ -461,18 +499,27 @@ impl App {
         scroll(
             "preferences-scroll",
             stack()
-                .child(row().justify_between().child(heading("设置", p)).child(
-                    self.preference_button(
-                        "about",
-                        "关于与更新",
-                        false,
-                        true,
-                        cx,
-                        |app, _, cx| {
-                            app.navigate(Page::About, cx);
-                        },
+                .child(
+                    row().justify_between().child(heading("设置", p)).child(
+                        row()
+                            .child(self.preference_button(
+                                "account",
+                                "账号",
+                                false,
+                                true,
+                                cx,
+                                |app, _, cx| app.open_account(None, cx),
+                            ))
+                            .child(self.preference_button(
+                                "about",
+                                "关于与更新",
+                                false,
+                                true,
+                                cx,
+                                |app, _, cx| app.navigate(Page::About, cx),
+                            )),
                     ),
-                ))
+                )
                 .child(tabs)
                 .child(section),
         )
@@ -881,20 +928,25 @@ impl App {
                 cx,
                 |app| app.prefs.confirm_close = !app.prefs.confirm_close,
             )))
-            .child(row().child(self.toggle(
+            .child(row().child(self.preference_switch(
                 "check-clipboard",
-                "检查剪切板中的 B 站链接",
+                "检查剪贴板中的 B 站链接",
                 self.prefs.check_clipboard,
                 cx,
-                |app| app.prefs.check_clipboard = !app.prefs.check_clipboard,
+                |app, checked| app.prefs.check_clipboard = checked,
             )))
-            .child(row().child(self.toggle(
+            .child(note(
+                "仅在窗口获得焦点时读取一次；识别到新链接时打开新建下载。",
+                p,
+            ))
+            .child(row().child(self.preference_switch(
                 "list-collapsed",
                 "列表默认折叠",
                 self.prefs.list_collapsed,
                 cx,
-                |app| app.prefs.list_collapsed = !app.prefs.list_collapsed,
+                |app, checked| app.prefs.list_collapsed = checked,
             )))
+            .child(note("记住每个剧集手动选择的展开或折叠状态。", p))
     }
 
     pub(super) fn render_about(

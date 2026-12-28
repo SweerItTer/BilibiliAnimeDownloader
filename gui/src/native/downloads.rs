@@ -492,7 +492,8 @@ impl App {
                     .h(px(28.))
                     .flex_shrink_0()
                     .flex()
-                    .items_center()
+                    .flex_col()
+                    .justify_center()
                     .child(
                         note(
                             if self.output.as_os_str().is_empty() {
@@ -502,6 +503,7 @@ impl App {
                             },
                             p,
                         )
+                        .line_clamp(1)
                         .text_ellipsis(),
                     ),
             )
