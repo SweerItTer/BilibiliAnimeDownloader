@@ -327,6 +327,15 @@ jobs:
         with:
           name: media-fixtures
           path: target/media-fixtures
+      - name: Set corpus fixture directory (Linux)
+        if: runner.os == 'Linux' && needs.scope.outputs.run_cli == 'true'
+        run: echo "BILI_MEDIA_FIXTURES=$GITHUB_WORKSPACE/target/media-fixtures" >> "$GITHUB_ENV"
+      - name: Set corpus fixture directory (Windows)
+        if: runner.os == 'Windows' && needs.scope.outputs.run_cli == 'true'
+        shell: pwsh
+        run: |
+          $env:BILI_MEDIA_FIXTURES = Join-Path $env:GITHUB_WORKSPACE "target/media-fixtures"
+          Add-Content -Path $env:GITHUB_ENV -Value "BILI_MEDIA_FIXTURES=$env:BILI_MEDIA_FIXTURES"
       - name: Verify image toolchains match the checkout
         if: runner.os == 'Linux'
         shell: bash
@@ -378,6 +387,28 @@ jobs:
           cache-bin: false
           cache-on-failure: ${{ github.event_name == 'pull_request' }}
           save-if: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name != 'pull_request' && github.ref_name == github.event.repository.default_branch) }}
+      - name: Build pinned native libraries (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python scripts/build_ffmpeg.py --target "${{ matrix.target }}" --prefix "target/native/${{ matrix.target }}" --source-cache target/native/sources
+      - name: Build pinned native libraries (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & $env:BILI_NATIVE_PYTHON scripts/build_ffmpeg.py --target "${{ matrix.target }}" --prefix "target/native/${{ matrix.target }}" --source-cache target/native/sources
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Set native discovery prefix (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          echo "FFMPEG_DIR=$GITHUB_WORKSPACE/target/native/${{ matrix.target }}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$GITHUB_WORKSPACE/target/native/${{ matrix.target }}/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+      - name: Set native discovery prefix (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:FFMPEG_DIR = Join-Path $env:GITHUB_WORKSPACE "target/native/${{ matrix.target }}"
+          Add-Content -Path $env:GITHUB_ENV -Value "FFMPEG_DIR=$env:FFMPEG_DIR"
+          Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:FFMPEG_DIR "bin")
       # Use release codegen on Windows to keep the SDK import library within the MSVC object limit.
       - name: Run locked workspace tests with required media corpus
         if: needs.scope.outputs.scope == 'full'
