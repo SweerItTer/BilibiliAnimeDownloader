@@ -115,6 +115,20 @@ Account entry is now in Settings; native sign-in was not exercised.
 
 The Linux render and interaction checks do not qualify Windows caption
 buttons (AC12). The offline launcher also refuses to reuse an existing root;
-the expand-state write was observed, not a reopened offline queue. Per-batch
-thread count is not implemented; the current concurrency is fixed when
-the core service is created, and there is no GUI setter.
+the expand-state write was observed, not a reopened offline queue.
+
+## Download-thread implementation
+
+The GUI saves the preferred default and captures the effective count at
+admission; the task's saved count survives retry independently of that
+preference. Core uses bounded range buffers and the existing checkpoints.
+
+Verification: Rust formatting, Clippy with `-D warnings`, 33 focused core
+tests, 34 focused GUI tests, and the Linux GUI build passed. The one
+ignored core test is the child helper run by the process recovery test.
+Loopback tests observed overlapping ranges, the shared connection cap,
+intact bytes, cancellation and resume, and safe serial fallback.
+On the private 720×480 Linux display, a saved default of 64 produced
+a job with 64; the override produced a separate job with 128 without
+changing the default. Both 0 and 129 blocked admission with the path
+and primary action still visible. No live transfer or Windows GUI check.

@@ -47,8 +47,18 @@ Risk: `discover.rs` is 2706 lines with search/browse code that becomes dead. Dec
 
 S1→S2→S3 are independent in files but ordered so prefs exist first. S4 depends on S2's main window existing.
 
-## Explicitly not done
+## Download-thread settings
 
-- Per-batch thread count (core `max_jobs` fixed at `CoreService::new`, `service.rs:80-82,1380`). Stays on settings page as 同时下载任务数, applied next launch.
-- Format control. Core infers container from output path (`remux.rs:216`).
-- Tray, drag-drop, any `bili_core` change.
+The GUI stores a default (initially 4) and offers an optional override in
+Advanced. It captures the effective value (1–128) in the existing job
+context at admission. No explicit context value on older records means
+single-stream transfer. This does not change the simultaneous-job limit.
+
+Core probes for exact byte ranges and a strong representation validator
+before parallelizing. Requests share the service connection semaphore and
+the batch's rate budget. Keep bounded range buffers and write only contiguous
+bytes with the existing digest, sync, and checkpoint path. Never mix ranges
+across validators; an unsupported range capability can use the existing
+single-stream transfer, not evade throttling or access errors.
+
+Format control, tray, and drag-and-drop stay out of scope.

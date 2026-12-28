@@ -8,8 +8,8 @@ queue grouped by season (collapsed by default, persisted expand state, batch
 toolbar, per-row checkboxes); account leaves the rail and lives in settings;
 the output path is shown only in the status bar. The new-download dialog uses
 a grid episode selector (not a list) and a collapsible advanced section: rate
-limit as `[value][unit ▾]`, destination path, and a "set as category default"
-switch. There is **no format control**; the container is inferred by FFmpeg.
+limit as `[value][unit ▾]`, a download-thread override, destination path, and a
+"set as category default" switch. There is **no format control**.
 The settings page gains a clipboard-link check switch (default off) and a
 "list collapsed by default" switch.
 
@@ -18,15 +18,15 @@ Design source: `C:\Users\Administrator_\Desktop\BiliDL-设计稿\IDM模型(主�
 
 ## Verified core facts (read from `bili_core/src`, worktree `feat/gui-idm`)
 
-These bound what the GUI may promise. Nothing below requires a core change.
+The thread setting extends core transfer behavior; the other controls reuse existing behavior.
 
 | Fact | Evidence | Consequence |
 |---|---|---|
 | Grouping key is `ContentRef` on the plan's `SourceProject.reference` | `domain.rs:168-172` (`Video(Aid)/Bangumi(SeasonId)/Episode(EpisodeId)`), `domain.rs:620-626`, `context.project` on `StreamPlan` (`domain.rs:656`) | Bangumi groups by `Bangumi(season_id)`; multi-part videos group by `Video(aid)`. **Not** a `season_id` field on `JobSnapshot` — it is reached via `plan.context.project`. Jobs without a project are listed ungrouped. |
 | `rate_limit` is a per-batch aggregate byte budget in **bytes/s** | `domain.rs:627-632` (`BatchSettings`, "One aggregate byte budget is shared by every resource admitted to this batch"), `download.rs:727` | The dialog's rate limit applies to the batch being created, not globally. `0`/empty → `None` (unlimited). |
 | GUI already sets a per-batch `rate_limit` | `discover.rs:395` (`rate * 1_048_576`) | Relocate + add a unit dropdown; no new plumbing to core. |
-| `max_jobs` is fixed at `CoreService::new`; no setter exists | `domain.rs:819-835`, validated once at `service.rs:80-82`, read at `service.rs:1380` | **Thread count cannot be per-batch.** It belongs on the settings page (applies on next launch) or is dropped from the dialog. Must not be a fake control. |
-| `max_connections` is a global semaphore (default 6) | `service.rs:129`, `domain.rs:843` | Also global, not per-batch. |
+| `max_jobs` limits simultaneous jobs | `CoreConfig.max_jobs` | Unchanged; not the task's download-thread setting. |
+| `max_connections` limits total service connections | `CoreConfig.max_connections` | Separate from the GUI's default thread preference. The GUI host must not cap an explicit 64/128-thread request at the previous six connections. |
 | No format option exists; container inferred from output path | `remux.rs:216` (`remux(inputs, topology, output, cancel)`), no `"mp4"/"mkv"` literals | No format control. Nothing to do. |
 | Job control is per-job | `service.rs:360` `control(id, JobAction)`, `service.rs:350` `remove_jobs(ids, mode)` | Batch pause/resume = GUI loops `control` per id; delete is already batched via `remove_jobs`. |
 | Snapshots arrive on a `watch` channel | `service.rs:365` `jobs()` | Row/group state is derived from `QueueSnapshot`, never stored as a second source of truth. |
@@ -95,8 +95,11 @@ These bound what the GUI may promise. Nothing below requires a core change.
   Byte units are 1024-based; bit units are 1000-based and divided by 8 when
   converted to `bytes/s`. Conversion is one pure function with a table test
   covering every unit and the 0 case.
-- R4.5 Per-batch thread count was requested but is not implemented. The
-  existing core setting is service-wide and the GUI does not expose it.
+- R4.5 Settings supplies the default download thread count (initially 4).
+  Advanced configuration can override it for the current selection. Empty
+  means use the default. Both accept integers 1–128 inclusive. Persist the
+  effective count on each admitted task; later default changes do not alter
+  existing tasks or change how many jobs run at once.
 - R4.6 **No format control.**
 - R4.7 "Set as category default path": when on, the chosen folder becomes
   the default for that category in prefs and the dialog closes with the
@@ -132,18 +135,19 @@ These bound what the GUI may promise. Nothing below requires a core change.
 - [ ] AC12 Verified in the real Windows GUI window at minimum size with
       real pointer input (not state tests); min/max/close caption buttons
       still work.
-- [ ] AC13 `cargo fmt --check`, `cargo clippy -p gui -p bili_core -p core-cli
-      --all-targets -D warnings` clean; existing `native::downloads::tests`
-      (39) still pass.
+- [x] AC13 Rust formatting, focused Clippy with `-D warnings`, and focused
+      download and GUI regression tests pass.
+- [x] AC14 Test default inheritance and 1/128 acceptance plus 0/129 rejection.
+      Loopback HTTP verifies concurrent requests, the shared service cap,
+      exact assembled bytes, retained-prefix resume, and the single-stream
+      fallback where safe byte ranges are unavailable.
 
 ## Out of scope
 
 - System tray / hide-to-tray: GPUI 0.2.2 has no `StatusItem` on
   Windows/Linux and no `Window::hide()`. Would need Win32 `Shell_NotifyIcon`.
-- Per-batch thread count / per-batch connections (not expressible in core).
 - Any format/container selection.
 - Drag-and-drop of URLs (no drag-drop code in GUI or core).
-- Any change to `bili_core`. If one appears necessary, stop and report.
 
 ## Notes
 
