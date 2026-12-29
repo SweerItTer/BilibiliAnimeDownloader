@@ -8,7 +8,7 @@ For everyday use, start with the [usage guide](USAGE.md). See the [full CLI refe
 
 ## Download and install
 
-The `v2.0.0-alpha.9` prerelease ships a Windows x64 native GUI ZIP and a Linux x64 CLI archive through [Releases](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases).
+The stable `v2.0.0` release ships a Windows x64 native GUI ZIP and a Linux x64 CLI archive through [Releases](https://github.com/SweerItTer/BilibiliAnimeDownloader/releases).
 
 Check your download against the release's `SHA256SUMS`. Extract the entire archive to a writable directory and keep its directory layout intact.
 
