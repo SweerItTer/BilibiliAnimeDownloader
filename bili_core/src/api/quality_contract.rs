@@ -647,8 +647,9 @@ fn plan_fingerprint_tracks_media_not_presentation_or_delivery_policy() {
     plan.destination = "/tmp/elsewhere.MP4".into();
     plan.merge = MergePolicy::Manual;
     plan.sidecars = SidecarPolicy {
-        subtitles: SubtitleSelection::None,
-        danmaku: false,
+        subtitles: SubtitleSelection::All,
+        danmaku: true,
+        ..SidecarPolicy::default()
     };
     plan.keep_temp = true;
     plan.catalog_revision = 999;

@@ -169,8 +169,8 @@ PowerShell 中对应的下载命令：
 | `--quality highest` 或 `--quality QUALITY_ID` | 默认 `highest`；也可指定正整数服务端清晰度档位 ID |
 | `--video-repr ID`、`--audio-repr ID` | 指定音视频流的精确约束 |
 | `--codec CODEC`、`--hdr MODE` | 指定清晰度结果中的编码或动态范围 |
-| `--subtitles all\|none\|LANGS\|track:ID,...` | 默认 `all`；逗号分隔的语言标签或轨道 ID，不能混用 |
-| `--danmaku current\|none` | 默认 `current`；保存当前可获得弹幕，不下载历史快照 |
+| `--subtitles all\|none\|LANGS\|track:ID,...` | 默认 `none`；可选全部、逗号分隔的语言标签或轨道 ID，后两者不能混用 |
+| `--danmaku current\|none` | 默认 `none`；选 `current` 保存当前可获得的弹幕，不下载历史快照 |
 | `--merge auto\|manual` | 默认 `auto`；`manual` 保留下载资源，之后使用受管任务 `merge` |
 | `--jobs N` | 并发任务数，默认 3 或配置值；支持 1–128 |
 | `--connections N` | 共享连接上限，默认 6 或配置值；支持 1–256 |
@@ -180,7 +180,7 @@ PowerShell 中对应的下载命令：
 
 `--list-resolutions` 可以配合 `--parts`、登录参数和 `--connections`，但不能显式配合 `--output`、`--quality`、精确选流/编码/HDR、字幕/弹幕/合并参数、`--jobs`、`--keep-temp`。即使显式填写的值恰好等于普通下载默认值，也会冲突。
 
-字幕语言标签或轨道 ID 必须与来源元数据匹配。选 `all` 时，来源确实没有字幕不算失败；明确请求了不存在的语言或轨道则会报告。JSON 字幕会保存原始 JSON 和 SRT，来源提供的 ASS 则保存为 ASS。弹幕保存为媒体旁的 JSONL、XML 和 ASS 文件。这些都是单独文件，不会烧录进画面。并非每个来源都有全部附件；请求的附件下载失败时，即使视频可用，命令也会返回非零结果。
+字幕语言标签或轨道 ID 必须与来源元数据匹配。选 `all` 时，来源没有字幕不算失败；明确请求了不存在的语言或轨道则会报告。CLI 为每条选中的字幕保存一个 SRT，弹幕保存为一个 ASS。这些都是单独文件，不会烧录进画面。请求的附件下载失败时，即使视频可用，命令也会返回非零结果。
 
 <a id="resume"></a>
 ## 查看、中断与恢复任务

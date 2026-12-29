@@ -2398,14 +2398,7 @@ mod lifecycle_tests {
             numerator: 12345,
             denominator: 1000,
         });
-        plan.sidecars = if with_sidecars {
-            SidecarPolicy::default()
-        } else {
-            SidecarPolicy {
-                subtitles: SubtitleSelection::None,
-                danmaku: false,
-            }
-        };
+        plan.sidecars.danmaku = with_sidecars;
         plan.keep_temp = true;
         plan.context.as_mut().unwrap().profile_id = Some("removed-session-profile".into());
         plan.fingerprint = crate::api::plan_fingerprint(&plan).unwrap();
@@ -2843,7 +2836,10 @@ mod lifecycle_tests {
             segments: vec![],
             destination: output.clone(),
             merge: MergePolicy::Automatic,
-            sidecars: SidecarPolicy::default(),
+            sidecars: SidecarPolicy {
+                danmaku: true,
+                ..SidecarPolicy::default()
+            },
             keep_temp: false,
             catalog_revision: 1,
             context: None,
@@ -2870,10 +2866,7 @@ mod lifecycle_tests {
         journal.save(1, &mut [record], None).unwrap();
         drop(journal);
         let core = Core::new(config, Handle::current()).unwrap();
-        plan.sidecars = SidecarPolicy {
-            subtitles: SubtitleSelection::None,
-            danmaku: false,
-        };
+        plan.sidecars = SidecarPolicy::default();
         plan.title = "updated display title".into();
         plan.catalog_revision = 900;
         for skipped in [false, true] {

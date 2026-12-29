@@ -49,10 +49,7 @@ fn plan(root: &Path) -> StreamPlan {
         segments: Vec::new(),
         destination: root.join("output/final.mp4"),
         merge: MergePolicy::Manual,
-        sidecars: SidecarPolicy {
-            subtitles: SubtitleSelection::None,
-            danmaku: false,
-        },
+        sidecars: SidecarPolicy::default(),
         keep_temp: true,
         catalog_revision: 1,
         context: None,

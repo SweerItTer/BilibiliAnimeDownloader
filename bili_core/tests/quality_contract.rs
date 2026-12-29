@@ -46,10 +46,7 @@ fn selection() -> DownloadSelection {
         dynamic_range: None,
         output: None,
         merge: MergePolicy::Automatic,
-        sidecars: SidecarPolicy {
-            subtitles: SubtitleSelection::None,
-            danmaku: false,
-        },
+        sidecars: SidecarPolicy::default(),
         keep_temp: false,
     }
 }
