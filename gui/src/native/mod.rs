@@ -2,24 +2,27 @@ mod discover;
 mod downloads;
 mod preferences;
 mod widgets;
+#[cfg(windows)]
+mod windows_caption;
 
 use crate::{
     backend::{self, Bridge, Command, Event, Operation, Outcome},
-    prefs::{BackgroundScope, GuiPrefs},
+    prefs::GuiPrefs,
     update::{self, Status, UpdateState},
 };
-use bili_core::{AuthSnapshot, ErrorCode, JobAction, JobId, QueueSnapshot};
+use bili_core::{AuthSnapshot, CoreError, ErrorCode, JobAction, JobId, JobPhase, QueueSnapshot};
 use discover::DiscoverView;
 use downloads::QueueView;
+#[cfg(not(windows))]
+use gpui::MouseButton;
 use gpui::{
     div, img, prelude::FluentBuilder, px, rgba, AppContext, Context, Entity, FocusHandle,
-    Focusable, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ObjectFit,
-    ParentElement, Render, Rgba, StatefulInteractiveElement, Styled, StyledImage, Subscription,
-    Window, WindowAppearance, WindowControlArea,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ObjectFit, ParentElement, Render,
+    Rgba, StatefulInteractiveElement, Styled, StyledImage, Subscription, Window, WindowAppearance,
 };
 use gpui_component::{
     dialog::DialogButtonProps,
-    input::{Input, InputEvent, InputState},
+    input::{InputEvent, InputState},
     Root, StyledExt, Theme, ThemeMode, WindowExt,
 };
 use preferences::PreferencesView;
@@ -29,11 +32,10 @@ use std::{
     sync::{mpsc::Sender, Arc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use widgets::{button, caption_button, heading, Palette};
+use widgets::{button, caption_button, heading, Palette, CAPTION_HEIGHT};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
-    NewDownload,
     Downloads,
     Settings,
     About,
@@ -93,6 +95,18 @@ impl App {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        #[cfg(windows)]
+        let startup_error = match windows_caption::install(
+            window,
+            widgets::CAPTION_HEIGHT,
+            widgets::CAPTION_BUTTON_WIDTH,
+        ) {
+            Ok(()) => startup_error,
+            Err(error) => {
+                eprintln!("Unable to install the Windows title bar: {error}");
+                startup_error.or_else(|| Some("Windows 标题栏初始化失败。".into()))
+            }
+        };
         if std::env::var_os("BILI_GUI_RENDER_DIAGNOSTICS").is_some() {
             if let Some(gpu) = window.gpu_specs() {
                 eprintln!(
@@ -108,20 +122,44 @@ impl App {
         });
         let focus = cx.focus_handle();
         focus.focus(window);
+        // Keep keyboard focus within the details overlay while it is open.
+        cx.on_focus_in(&focus, window, |app, window, _| {
+            app.focus_queue_detail(window);
+        })
+        .detach();
         // A control can disappear on navigation; retain a window-local key dispatch path.
-        cx.on_focus_lost(window, |app, window, _| app.focus.focus(window))
-            .detach();
+        cx.on_focus_lost(window, |app, window, cx| {
+            if app.queue_detail_open() {
+                app.focus_queue_detail(window);
+            } else if !window.has_active_dialog(cx) {
+                app.focus.focus(window);
+            }
+        })
+        .detach();
         cx.observe_window_appearance(window, |app, window, cx| {
             app.system_dark = system_dark(window);
             cx.notify();
         })
         .detach();
-        let download_link = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("粘贴链接 / BV / av / ep / ss，回车解析")
-        });
-        cx.subscribe_in(&download_link, window, |app, input, event, _, cx| {
-            if matches!(event, InputEvent::PressEnter { secondary: false }) {
-                app.resolve_download(&input.read(cx).value(), false, cx);
+        let download_link =
+            cx.new(|cx| InputState::new(window, cx).placeholder("粘贴链接或输入编号"));
+        cx.subscribe_in(
+            &download_link,
+            window,
+            |app, input, event, _, cx| match event {
+                InputEvent::PressEnter { secondary: false } => {
+                    app.resolve_download(&input.read(cx).value(), false, cx);
+                }
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        )
+        .detach();
+        // New download is rendered in the separate dialog layer.
+        let entity = cx.entity();
+        cx.observe_in(&entity, window, |app, _, window, _| {
+            if app.new_download_open() {
+                window.refresh();
             }
         })
         .detach();
@@ -137,6 +175,9 @@ impl App {
                 return;
             }
             app.last_clipboard = Some(text.to_owned());
+            if window.has_active_dialog(cx) || app.queue_detail_open() {
+                return;
+            }
             app.resolve_download(text, true, cx);
         });
         let wake = bridge.as_ref().map(|bridge| Arc::clone(&bridge.changed));
@@ -153,6 +194,7 @@ impl App {
             }
         })
         .detach();
+        let settings = PreferencesView::new(window, cx, prefs.opacity);
         Self {
             initializing: bridge.is_some(),
             bridge,
@@ -186,7 +228,7 @@ impl App {
             queued_clipboard: None,
             _window_activation: window_activation,
             queue: QueueView::default(),
-            settings: PreferencesView::new(window, cx),
+            settings,
             confirming_close: false,
             closing: false,
             stopped: false,
@@ -227,13 +269,16 @@ impl App {
             && (!needs_current_queue || self.awaiting_snapshot.is_empty())
         {
             let discovery = matches!(&operation, Operation::Resolve(_));
+            let inline_feedback = matches!(&operation, Operation::OutputInfo(_));
             if self.send(Command::Run(operation)) {
                 self.pending = true;
                 self.pending_since = Some(Instant::now());
                 self.request_navigation = self.navigation;
                 self.recovering_discovery = discovery;
-                self.error = None;
-                self.notice = None;
+                if !inline_feedback {
+                    self.error = None;
+                    self.notice = None;
+                }
             }
         }
         cx.notify();
@@ -265,9 +310,6 @@ impl App {
 
     fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page != page {
-            if self.page == Page::NewDownload {
-                self.save_config_draft(cx);
-            }
             self.page = page;
             self.navigation = self.navigation.wrapping_add(1);
         }
@@ -280,7 +322,7 @@ impl App {
             || self.native_picker_open
             || !window.is_window_active()
             || window.has_active_dialog(cx)
-            || window.has_active_sheet(cx)
+            || self.queue_detail_open()
             || window
                 .focused_input(cx)
                 .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
@@ -332,17 +374,26 @@ impl App {
         self.navigate(self.account_return, cx);
     }
 
-    fn collect(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Duration {
-        let mut changed = false;
-        if let Some(bridge) = &self.bridge {
-            let snapshot = bridge.snapshots.borrow();
-            if !Arc::ptr_eq(&self.snapshot, &snapshot) {
-                self.snapshot = Arc::clone(&snapshot);
-                changed = true;
-                self.awaiting_snapshot
-                    .retain(|id| !self.snapshot.jobs.iter().any(|job| &job.id == id));
+    fn collect_snapshot(&mut self) -> bool {
+        let Some(bridge) = &self.bridge else {
+            return false;
+        };
+        let snapshot = bridge.snapshots.borrow();
+        if Arc::ptr_eq(&self.snapshot, &snapshot) {
+            return false;
+        }
+        self.snapshot = Arc::clone(&snapshot);
+        if !self.awaiting_snapshot.is_empty() {
+            for job in &self.snapshot.jobs {
+                self.awaiting_snapshot.remove(&job.id);
             }
         }
+        true
+    }
+
+    fn collect(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Duration {
+        let snapshot_changed = self.collect_snapshot();
+        let mut changed = snapshot_changed;
         loop {
             let event = self.bridge.as_mut().map(|bridge| bridge.events.try_recv());
             match event {
@@ -361,6 +412,10 @@ impl App {
                     self.restart_after_shutdown = None;
                     self.pending_since = None;
                     self.preferences_operation_failed(cx);
+                    self.fail_queue_media(&CoreError::new(
+                        ErrorCode::Shutdown,
+                        "downloads bridge stopped",
+                    ));
                     self.error = Some("下载后台已停止，请重新启动应用。".into());
                     changed = true;
                     break;
@@ -368,9 +423,20 @@ impl App {
                 _ => break,
             }
         }
+        // Admission receipts and the latest queue state arrive on separate channels.
+        let latest_snapshot_changed = self.collect_snapshot();
+        changed |= latest_snapshot_changed;
+        if snapshot_changed || latest_snapshot_changed {
+            self.sync_queue_detail(window, cx);
+        }
+        self.finish_new_download(window, cx);
         if !self.prefs.check_clipboard {
             self.queued_clipboard = None;
-        } else if self.discover_available() {
+        } else if self.discover_available()
+            && self.page == Page::Downloads
+            && !window.has_active_dialog(cx)
+            && !self.queue_detail_open()
+        {
             if let Some(text) = self.queued_clipboard.take() {
                 self.resolve_download(&text, true, cx);
             }
@@ -445,6 +511,7 @@ impl App {
                     self.error = Some(backend::error_message(&error));
                 }
             }
+            Event::AvatarLoaded(result) => self.queue.avatar_loaded(result),
             Event::Finished(result) => {
                 self.pending = false;
                 self.pending_since = None;
@@ -464,6 +531,9 @@ impl App {
                         }
                     }
                     Err(error) => {
+                        if self.fail_queue_media(&error) {
+                            return;
+                        }
                         let shown_in_discover = self.discover_failed(&error);
                         self.preferences_operation_failed(cx);
                         if !shown_in_discover && error.code != ErrorCode::Cancelled {
@@ -484,6 +554,13 @@ impl App {
                 self.pending_since = None;
                 self.preferences_operation_failed(cx);
                 self.controls.clear();
+                match &result {
+                    Err(error) => self.fail_queue_media(error),
+                    Ok(_) => self.fail_queue_media(&CoreError::new(
+                        ErrorCode::Shutdown,
+                        "downloads bridge stopped",
+                    )),
+                };
                 match result {
                     Ok(_) if self.closing => self.finish_close(cx),
                     Ok(_) => self.error = Some("下载后台已停止。".into()),
@@ -501,6 +578,11 @@ impl App {
         if matches!(&outcome, Outcome::Retargeted(_)) && self.page == Page::Account {
             self.return_from_accounts(cx);
         }
+        // A clipboard lookup started before the sheet opened can still finish.
+        // Do not stack its dialog on the sheet: Root shares modal return focus.
+        if matches!(&outcome, Outcome::Detail(_)) {
+            self.close_queue_detail(window, cx);
+        }
         if let Some(outcome) = self
             .discover_outcome(outcome, window, cx)
             .and_then(|outcome| self.queue_outcome(outcome, window, cx))
@@ -513,10 +595,21 @@ impl App {
         if self.closing || self.confirming_close {
             return;
         }
-        if !self.prefs.confirm_close {
+        if !self.prefs.confirm_close
+            || self.stopped
+            || !self.bridge.as_ref().is_some_and(|bridge| {
+                bridge
+                    .snapshots
+                    .borrow()
+                    .jobs
+                    .iter()
+                    .any(|job| job.phase.is_active() && job.phase != JobPhase::Committing)
+            })
+        {
             self.begin_close(cx);
             return;
         }
+        self.close_queue_detail(window, cx);
         self.confirming_close = true;
         let app = cx.weak_entity();
         let cleanup = app.clone();
@@ -526,7 +619,7 @@ impl App {
             dialog
                 .confirm()
                 .title("退出 BiliDL？")
-                .child("进行中的下载会暂停，并保留可继续的状态。")
+                .child("排队或进行中的下载会暂停，并保留可继续的状态。")
                 .button_props(
                     DialogButtonProps::default()
                         .ok_text("保存并退出")
@@ -628,116 +721,66 @@ impl Render for App {
         let scale = self.prefs.ui_scale;
         window.set_rem_size(px(16. * scale));
         let narrow = f32::from(window.viewport_size().width) < 1024. || self.prefs.compact;
-        let rail_width = if narrow { 144. } else { 192. };
-        let rail = self.settings.background(&self.prefs, cx);
-        let has_background = rail.is_some();
-        let mut nav = div()
-            .id("navigation")
+        let background = self
+            .settings
+            .background(&self.prefs, cx)
+            .filter(|_| self.prefs.opacity > 0.);
+        let has_background = background.is_some();
+        let title_label = div()
+            .flex_1()
+            .h_full()
             .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .w(px(rail_width))
-            .p_2()
-            .gap_1()
-            .bg(
-                if has_background && self.prefs.background_scope == BackgroundScope::Full {
-                    Rgba { a: 0.86, ..p.rail }
-                } else {
-                    p.rail
-                },
-            );
-        for (id, label, page) in [
-            ("downloads", "下载", Page::Downloads),
-            ("settings", "设置", Page::Settings),
-        ] {
-            let selected = self.page == page
-                || (page == Page::Settings && matches!(self.page, Page::About | Page::Account));
-            nav = nav.child(
-                div()
-                    .id(id)
-                    .focusable()
-                    .tab_stop(true)
-                    .h(px(34.))
-                    .px_3()
-                    .rounded(px(8.))
-                    .flex()
-                    .items_center()
-                    .bg(if selected { p.tint } else { rgba(0) })
-                    .text_color(if selected { p.accent } else { p.text })
-                    .hover(move |d| d.bg(p.tint))
-                    .focus(move |d| d.border_1().border_color(p.accent))
-                    .child(label)
-                    .on_click(cx.listener(move |app, _, _, cx| app.navigate(page, cx))),
-            );
-        }
+            .items_center()
+            .px_4()
+            .text_xs()
+            .font_semibold()
+            .text_color(p.text)
+            .child("BiliDL");
+        #[cfg(not(windows))]
+        let title_label = title_label.on_mouse_down(MouseButton::Left, |e, window, _| {
+            if e.click_count == 2 {
+                window.zoom_window();
+            } else {
+                window.start_window_move();
+            }
+        });
+        let maximize_icon = if window.is_maximized() {
+            "icons/window-restore.svg"
+        } else {
+            "icons/window-maximize.svg"
+        };
         let title = div()
-            .h(px(32.))
+            .h(px(CAPTION_HEIGHT))
             .flex_shrink_0()
             .flex()
             .items_center()
             .bg(p.rail)
             .border_b_1()
             .border_color(Rgba { a: 0.20, ..p.muted })
-            .child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .px_4()
-                    .text_xs()
-                    .font_semibold()
-                    .child("BiliDL")
-                    .when(cfg!(windows), |el| {
-                        el.window_control_area(WindowControlArea::Drag)
-                    })
-                    .when(!cfg!(windows), |el| {
-                        el.on_mouse_down(MouseButton::Left, |e, window, _| {
-                            if e.click_count == 2 {
-                                window.zoom_window();
-                            } else {
-                                window.start_window_move();
-                            }
-                        })
-                    }),
-            )
+            .child(title_label)
             .child(caption_button(
                 "minimize",
-                "−",
-                WindowControlArea::Min,
+                "icons/window-minimize.svg",
                 p,
+                #[cfg(not(windows))]
                 cx.listener(|_, _, window, _| window.minimize_window()),
             ))
             .child(caption_button(
                 "maximize",
-                "□",
-                WindowControlArea::Max,
+                maximize_icon,
                 p,
+                #[cfg(not(windows))]
                 cx.listener(|_, _, window, _| window.zoom_window()),
             ))
             .child(caption_button(
                 "close",
-                "×",
-                WindowControlArea::Close,
+                "icons/window-close.svg",
                 p,
+                #[cfg(not(windows))]
                 cx.listener(|app, _, window, cx| app.request_close(window, cx)),
             ));
         let page = match self.page {
-            Page::Downloads => div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .gap_3()
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .child(Input::new(&self.download_link).disabled(!self.discover_available()))
-                        .child(self.discover_status(p, cx)),
-                )
-                .child(self.render_downloads(window, cx))
-                .into_any_element(),
-            Page::NewDownload => self.render_config(window, p, cx).into_any_element(),
+            Page::Downloads => self.render_downloads(window, cx).into_any_element(),
             Page::Settings => self.render_preferences(window, cx),
             Page::About => self.render_about(window, cx),
             Page::Account => self.render_accounts(window, cx),
@@ -775,8 +818,22 @@ impl Render for App {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap_3()
-            .p(if narrow { px(16.) } else { px(24.) })
+            .when(self.page != Page::Downloads, |d| {
+                d.gap_3().p(if narrow { px(16.) } else { px(24.) }).when(
+                    self.page == Page::Settings,
+                    |d| {
+                        d.child(
+                            div().flex().child(
+                                button("back-to-downloads", "", p, false)
+                                    .gap_2()
+                                    .child(crate::icons::glyph("icons/arrow-left.svg", p.text))
+                                    .child("返回下载")
+                                    .on_click(cx.listener(|app, _, _, cx| app.open_downloads(cx))),
+                            ),
+                        )
+                    },
+                )
+            })
             .when(has_background, |d| {
                 d.bg(Rgba {
                     a: 0.86,
@@ -792,21 +849,14 @@ impl Render for App {
                     .map(|notice| div().text_sm().text_color(p.muted).child(notice)),
             )
             .child(page);
-        let behind = rail.map(|image| {
-            div()
-                .absolute()
-                .inset_0()
-                .when(
-                    self.prefs.background_scope == BackgroundScope::WithoutSidebar,
-                    |d| d.left(px(rail_width)),
-                )
-                .overflow_hidden()
-                .child(
-                    img(image)
-                        .object_fit(ObjectFit::Cover)
-                        .size_full()
-                        .opacity(self.prefs.opacity / 100.),
-                )
+        let detail = self.render_queue_detail(background.as_ref(), p, window, cx);
+        let behind = background.map(|image| {
+            div().absolute().inset_0().overflow_hidden().child(
+                img(image)
+                    .object_fit(ObjectFit::Cover)
+                    .size_full()
+                    .opacity(self.prefs.opacity / 100.),
+            )
         });
         let body = div()
             .relative()
@@ -814,7 +864,6 @@ impl Render for App {
             .min_h_0()
             .flex()
             .children(behind)
-            .child(nav)
             .child(content);
         let overlay = if self.closing {
             Some(
@@ -839,17 +888,22 @@ impl Render for App {
             None
         };
         div()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::on_key_down))
             .relative()
             .size_full()
-            .flex()
-            .flex_col()
             .bg(p.canvas)
             .text_color(p.text)
             .text_sm()
-            .child(title)
-            .child(body)
+            .child(
+                div()
+                    .track_focus(&self.focus)
+                    .on_key_down(cx.listener(Self::on_key_down))
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(title)
+                    .child(body),
+            )
+            .children(detail)
             .children(overlay)
     }
 }

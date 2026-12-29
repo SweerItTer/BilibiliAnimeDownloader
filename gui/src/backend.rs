@@ -1,7 +1,13 @@
 //! Bounded native-shell adapter. Core owns all network and durable job behavior.
 //! The host retains this worker and joins it before dropping its Tokio runtime.
 use bili_core::{auth::QrStatus, *};
-use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     runtime::Handle,
     sync::{mpsc, watch, Notify},
@@ -32,6 +38,44 @@ pub struct AdmissionRequest {
     pub context: DownloadContext,
 }
 
+#[derive(Clone, Copy)]
+enum AdmissionStage {
+    Preparing,
+    Enqueue,
+}
+
+pub(crate) struct AdmissionFailure {
+    stage: AdmissionStage,
+    ordinal: Option<u32>,
+    cause: String,
+    code: String,
+}
+
+impl AdmissionFailure {
+    fn new(stage: AdmissionStage, ordinal: Option<u32>, error: &CoreError) -> Self {
+        Self {
+            stage,
+            ordinal,
+            cause: error_message(error),
+            code: error_code(error),
+        }
+    }
+
+    pub fn message(&self) -> String {
+        let stage = match self.stage {
+            AdmissionStage::Preparing => "准备媒体失败",
+            AdmissionStage::Enqueue => "加入下载队列失败",
+        };
+        match self.ordinal {
+            Some(ordinal) => format!(
+                "第 {ordinal} 部分：{stage}。{}（{}）",
+                self.cause, self.code
+            ),
+            None => format!("{stage}。{}（{}）", self.cause, self.code),
+        }
+    }
+}
+
 pub enum Operation {
     Resolve(String),
     Enqueue {
@@ -59,6 +103,7 @@ pub enum Operation {
         path: PathBuf,
         select: bool,
     },
+    OpenOutputDirectory(PathBuf),
     Login {
         remember: bool,
         activate: bool,
@@ -73,6 +118,7 @@ pub enum Command {
     Run(Operation),
     Cancel,
     Control(JobId, JobAction),
+    Avatar(String),
     RetryInit,
 }
 
@@ -81,17 +127,24 @@ pub enum Outcome {
     Enqueued {
         receipts: Vec<AdmissionReceipt>,
         cancelled: bool,
-        error: Option<CoreError>,
+        error: Option<AdmissionFailure>,
     },
     Prepared {
         items: Vec<PreparedItem>,
         profile: Option<String>,
         refresh: bool,
     },
-    OutputInfo(OutputInfo),
+    OutputInfo {
+        id: JobId,
+        result: Result<OutputInfo>,
+    },
     Removed(RemovalReport),
     Retargeted(JobId),
     Revealed,
+    LocationFailed {
+        path: PathBuf,
+        error: CoreError,
+    },
     Auth(AuthSnapshot),
     ProfileAdded {
         auth: AuthSnapshot,
@@ -106,6 +159,7 @@ pub enum Event {
     Finished(Result<Outcome>),
     Login(AuthSnapshot),
     Controlled(JobId, Result<()>),
+    AvatarLoaded(Result<CoverBytes>),
     Stopped(Result<ShutdownReport>),
 }
 
@@ -192,7 +246,11 @@ fn without_verification(mut event: Event) -> Event {
         Event::InitFailed(error)
         | Event::Finished(Err(error))
         | Event::Controlled(_, Err(error))
-        | Event::Stopped(Err(error)) => error.verification = None,
+        | Event::AvatarLoaded(Err(error))
+        | Event::Stopped(Err(error))
+        | Event::Finished(Ok(Outcome::OutputInfo {
+            result: Err(error), ..
+        })) => error.verification = None,
         Event::Finished(Ok(Outcome::Prepared { items, .. })) => {
             for (_, result) in items.iter_mut().flat_map(|item| &mut item.catalogs) {
                 if let Err(error) = result {
@@ -200,12 +258,9 @@ fn without_verification(mut event: Event) -> Event {
                 }
             }
         }
-        Event::Finished(Ok(Outcome::Enqueued {
-            error: Some(error), ..
+        Event::Finished(Ok(Outcome::OutputInfo {
+            result: Ok(info), ..
         })) => {
-            error.verification = None;
-        }
-        Event::Finished(Ok(Outcome::OutputInfo(info))) => {
             for error in info.components.iter_mut().filter_map(|c| c.error.as_mut()) {
                 error.verification = None;
             }
@@ -316,6 +371,7 @@ trait Session: Clone + Send + 'static {
         changed: Arc<Notify>,
     ) -> SessionFuture<Result<Outcome>>;
     fn control(self, id: JobId, action: JobAction) -> SessionFuture<(JobId, Result<()>)>;
+    fn avatar(self, url: String) -> SessionFuture<Result<CoverBytes>>;
 }
 
 impl Session for Core {
@@ -330,6 +386,18 @@ impl Session for Core {
     }
     fn control(self, id: JobId, action: JobAction) -> SessionFuture<(JobId, Result<()>)> {
         Box::pin(async move { (id, Core::control(&self, id, action).await) })
+    }
+    fn avatar(self, url: String) -> SessionFuture<Result<CoverBytes>> {
+        Box::pin(async move {
+            tokio::time::timeout(Duration::from_secs(2), Core::avatar(&self, url))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(CoreError::new(
+                        ErrorCode::Transport,
+                        "avatar request timed out",
+                    ))
+                })
+        })
     }
 }
 
@@ -358,6 +426,7 @@ async fn serve_session<S: Session>(
     }
     let mut foreground = JoinSet::new();
     let mut controls = JoinSet::new();
+    let mut avatars = JoinSet::new();
     let mut cancellation: Option<watch::Sender<bool>> = None;
     let mut worker_error = None;
     loop {
@@ -382,6 +451,13 @@ async fn serve_session<S: Session>(
                     break;
                 }
             }
+            result = avatars.join_next(), if !avatars.is_empty() => {
+                let Some(Ok(result)) = result else {
+                    worker_error = Some(CoreError::new(ErrorCode::Corruption, "GUI avatar worker failed"));
+                    break;
+                };
+                if !session_emit(&mut io, Event::AvatarLoaded(result)).await { break; }
+            }
             command = io.commands.recv() => match command {
                 Some(Command::Run(operation)) if foreground.is_empty() => {
                     let (tx, rx) = watch::channel(false);
@@ -399,6 +475,12 @@ async fn serve_session<S: Session>(
                         controls.spawn(session.clone().control(id, action));
                     } else {
                         if !session_emit(&mut io, Event::Controlled(id, Err(CoreError::new(ErrorCode::Busy, "too many GUI controls")))).await { break; }
+                    }
+                }
+                Some(Command::Avatar(url)) => {
+                    // Decorative and bounded: it never takes the single foreground slot.
+                    if avatars.is_empty() {
+                        avatars.spawn(session.clone().avatar(url));
                     }
                 }
                 Some(Command::RetryInit) => {}
@@ -423,6 +505,7 @@ async fn serve_session<S: Session>(
     // let core pause, checkpoint and join its owned transfer/remux workers.
     while foreground.join_next().await.is_some() {}
     while controls.join_next().await.is_some() {}
+    while avatars.join_next().await.is_some() {}
     worker_error
 }
 
@@ -485,7 +568,10 @@ async fn execute(
             .auth(AuthAction::ForgetProfile { id })
             .await
             .map(Outcome::Auth),
-        Operation::OutputInfo(id) => core.output_info(id).await.map(Outcome::OutputInfo),
+        Operation::OutputInfo(id) => Ok(Outcome::OutputInfo {
+            id,
+            result: core.output_info(id).await,
+        }),
         Operation::Remove { ids, mode } => core.remove_jobs(ids, mode).await.map(Outcome::Removed),
         Operation::RetargetProfile { id, profile } => core
             .retarget_profile(id, profile)
@@ -494,9 +580,14 @@ async fn execute(
         Operation::Reveal { path, select } => {
             tokio::task::spawn_blocking(move || reveal(path, select))
                 .await
-                .map_err(|_| CoreError::new(ErrorCode::Filesystem, "open output location"))?
-                .map(|_| Outcome::Revealed)
+                .map_err(|_| CoreError::new(ErrorCode::Filesystem, "open output location"))
         }
+        Operation::OpenOutputDirectory(path) => tokio::task::spawn_blocking(move || {
+            let result = create_output_directory(&path).and_then(|()| open_location(&path, false));
+            location_outcome(path, result)
+        })
+        .await
+        .map_err(|_| CoreError::new(ErrorCode::Filesystem, "open output location")),
         Operation::Enqueue {
             selections,
             output_dir,
@@ -506,6 +597,11 @@ async fn execute(
             // This makes an unsupported strict quality a blocking batch error.
             let mut plans = Vec::new();
             for request in selections {
+                let ordinal = request
+                    .context
+                    .project
+                    .as_ref()
+                    .map(|project| project.ordinal);
                 let result = tokio::select! {
                     biased;
                     _ = wait_cancel(&mut cancel) => {
@@ -519,7 +615,11 @@ async fn execute(
                         return Ok(Outcome::Enqueued {
                             receipts,
                             cancelled: false,
-                            error: Some(error),
+                            error: Some(AdmissionFailure::new(
+                                AdmissionStage::Preparing,
+                                ordinal,
+                                &error,
+                            )),
                         });
                     }
                 };
@@ -537,10 +637,19 @@ async fn execute(
                 match core.enqueue(plan.clone()).await {
                     Ok(id) => receipts.push(AdmissionReceipt { id, plan }),
                     Err(error) => {
+                        let ordinal = plan
+                            .context
+                            .as_ref()
+                            .and_then(|context| context.project.as_ref())
+                            .map(|project| project.ordinal);
                         return Ok(Outcome::Enqueued {
                             receipts,
                             cancelled: false,
-                            error: Some(error),
+                            error: Some(AdmissionFailure::new(
+                                AdmissionStage::Enqueue,
+                                ordinal,
+                                &error,
+                            )),
                         });
                     }
                 }
@@ -573,7 +682,7 @@ async fn execute(
         Operation::Logout => core.auth(AuthAction::Logout).await.map(Outcome::Auth),
         Operation::Anonymous => core.auth(AuthAction::Anonymous).await.map(Outcome::Auth),
         Operation::ValidateOutput(path) => {
-            tokio::task::spawn_blocking(move || validate_output(path))
+            tokio::task::spawn_blocking(move || validate_output(&path).map(|()| path))
                 .await
                 .map_err(|_| CoreError::new(ErrorCode::Filesystem, "check GUI output directory"))?
                 .map(Outcome::Output)
@@ -679,14 +788,14 @@ pub(crate) fn recycle_files(paths: &[PathBuf]) -> Result<()> {
         .map_err(|_| CoreError::new(ErrorCode::Filesystem, "move owned output to recycle bin"))
 }
 
-fn validate_output(path: PathBuf) -> Result<PathBuf> {
+fn validate_output(path: &Path) -> Result<()> {
     if !path.is_absolute() {
         return Err(CoreError::new(
             ErrorCode::InvalidInput,
             "output directory must be absolute",
         ));
     }
-    let mut existing = path.as_path();
+    let mut existing = path;
     loop {
         match std::fs::metadata(existing) {
             Ok(metadata) => {
@@ -696,7 +805,7 @@ fn validate_output(path: PathBuf) -> Result<PathBuf> {
                         "output directory is not writable",
                     ));
                 }
-                return Ok(path);
+                return Ok(());
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 existing = existing.parent().ok_or_else(|| {
@@ -711,20 +820,67 @@ fn validate_output(path: PathBuf) -> Result<PathBuf> {
     }
 }
 
-fn reveal(path: PathBuf, select: bool) -> Result<()> {
-    if !path.is_absolute() || !path.exists() {
+fn create_output_directory(path: &Path) -> Result<()> {
+    validate_output(path)?;
+    std::fs::create_dir_all(path).map_err(CoreError::io)
+}
+
+fn recorded_location(path: &Path, select: bool) -> Result<(&Path, bool)> {
+    let unavailable = || CoreError::new(ErrorCode::Filesystem, "output location unavailable");
+    if !path.is_absolute() {
         return Err(CoreError::new(
-            ErrorCode::Filesystem,
-            "output location unavailable",
+            ErrorCode::InvalidInput,
+            "recorded output path must be absolute",
         ));
     }
+    let directory = if select {
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => return Ok((path, true)),
+            Ok(_) => return Err(unavailable()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(CoreError::io(error)),
+        }
+        path.parent().ok_or_else(unavailable)?
+    } else {
+        path
+    };
+    match std::fs::metadata(directory) {
+        Ok(metadata) if metadata.is_dir() => Ok((directory, false)),
+        Ok(_) => Err(unavailable()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(unavailable()),
+        Err(error) => Err(CoreError::io(error)),
+    }
+}
+
+fn location_outcome(path: PathBuf, result: Result<()>) -> Outcome {
+    match result {
+        Ok(()) => Outcome::Revealed,
+        Err(error) => Outcome::LocationFailed { path, error },
+    }
+}
+
+fn reveal(path: PathBuf, select: bool) -> Outcome {
+    let result =
+        recorded_location(&path, select).and_then(|(target, select)| open_location(target, select));
+    location_outcome(path, result)
+}
+
+fn open_location(path: &Path, select: bool) -> Result<()> {
     #[cfg(windows)]
     {
+        use std::{ffi::OsString, os::windows::process::CommandExt};
+
         let mut command = std::process::Command::new("explorer.exe");
         if select {
-            command.arg("/select,");
+            // Explorer parses the comma and quoted filename as one switch.
+            let mut argument = OsString::from("/select,\"");
+            argument.push(path);
+            argument.push("\"");
+            command.raw_arg(argument);
+        } else {
+            command.arg(path);
         }
-        command.arg(&path).spawn().map_err(CoreError::io)?;
+        command.spawn().map_err(CoreError::io)?;
         Ok(())
     }
     #[cfg(target_os = "linux")]
@@ -733,7 +889,7 @@ fn reveal(path: PathBuf, select: bool) -> Result<()> {
             path.parent()
                 .ok_or_else(|| CoreError::new(ErrorCode::Filesystem, "output parent unavailable"))?
         } else {
-            path.as_path()
+            path
         };
         std::process::Command::new("xdg-open")
             .arg(directory)
@@ -743,7 +899,7 @@ fn reveal(path: PathBuf, select: bool) -> Result<()> {
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = select;
+        let _ = (path, select);
         Err(CoreError::new(
             ErrorCode::NativeCapability,
             "file location unavailable on this platform",
@@ -762,6 +918,55 @@ pub fn error_message(error: &CoreError) -> String {
         }
     }
     let specific = match (error.code, error.operation.as_str()) {
+        (ErrorCode::InvalidInput, "output directory must be absolute") => {
+            Some("保存目录必须是绝对路径。")
+        }
+        (ErrorCode::InvalidInput, "selection does not match quality catalog") => {
+            Some("所选分 P 或分集与画质数据不匹配，请重新解析后选择。")
+        }
+        (ErrorCode::InvalidInput, "video part does not exist") => Some("链接指定的分 P 不存在。"),
+        (ErrorCode::InvalidInput, "stream URL malformed") => {
+            Some("站点返回的媒体流地址格式无效。")
+        }
+        (ErrorCode::InvalidInput, "stream host is not allowed") => {
+            Some("站点返回的媒体流地址不符合安全要求。")
+        }
+        (
+            ErrorCode::InvalidInput,
+            "DASH segment URL missing"
+            | "DASH stream URL missing"
+            | "direct stream URL missing"
+            | "stream host missing"
+            | "DASH stream has no segments",
+        )
+        | (ErrorCode::Unavailable, "no downloadable stream locator" | "no stream representations returned") => {
+            Some("站点未返回完整可下载的媒体流。")
+        }
+        (ErrorCode::Unavailable, "requested video representation unavailable") => {
+            Some("站点未返回所选画质的可下载视频流，请重新检查画质。")
+        }
+        (ErrorCode::Unavailable, "requested audio representation unavailable") => {
+            Some("站点未返回所选音频流，请重新检查媒体规格。")
+        }
+        (ErrorCode::Remux, "packet-copy input open" | "packet-copy input read") => {
+            Some("封装失败：无法打开或读取已下载的媒体。")
+        }
+        (ErrorCode::Remux, "packet-copy output open") => {
+            Some("封装失败：无法打开临时输出文件。")
+        }
+        (
+            ErrorCode::Remux,
+            "packet-copy output header" | "packet-copy output packet" | "packet-copy output trailer",
+        ) => Some("封装失败：无法写入 MP4 容器。"),
+        (ErrorCode::InvalidInput, "invalid stream plan") => {
+            Some("下载计划无效，请重新解析后添加。")
+        }
+        (ErrorCode::InvalidInput, "invalid download context") => {
+            Some("下载任务的来源信息、账号或批次设置无效，请重新检查。")
+        }
+        (ErrorCode::InvalidInput, "download threads out of range") => {
+            Some("下载线程数超出允许范围。")
+        }
         (ErrorCode::LoginRequired, "selected credential profile unavailable") => {
             Some("此任务原先使用的账号已不可用。请选择当前已登录的账号后重试。")
         }
@@ -795,6 +1000,12 @@ pub fn error_message(error: &CoreError) -> String {
         (ErrorCode::Filesystem, "output location unavailable") => {
             Some("文件或目录已不存在，无法打开所在位置。")
         }
+        (ErrorCode::InvalidInput, "recorded output path must be absolute") => {
+            Some("任务记录中的路径不是绝对路径，无法打开所在位置。")
+        }
+        (ErrorCode::NativeCapability, "file location unavailable on this platform") => {
+            Some("当前平台不支持打开文件所在位置。")
+        }
         (ErrorCode::Busy, "state directory already has a writer") => {
             Some("下载记录正在被另一个进程使用。请先退出使用此状态目录的 CLI 或 GUI。")
         }
@@ -819,9 +1030,8 @@ pub fn error_message(error: &CoreError) -> String {
             "此操作与当前任务或文件状态冲突，原记录与文件已保留。请查看错误信息后调整操作。"
         }
         ErrorCode::Busy => "当前操作尚未结束，请等待或先暂停相关任务。",
-        ErrorCode::NativeCapability | ErrorCode::Remux => {
-            "原生媒体处理不可用，请检查配套 FFmpeg 共享库。"
-        }
+        ErrorCode::NativeCapability => "FFmpeg 原生媒体能力不可用，请检查配套共享库。",
+        ErrorCode::Remux => "媒体封装失败，请查看错误信息或重试。",
         ErrorCode::Cancelled => "操作已取消。",
         ErrorCode::Corruption => "本地状态或后台任务异常，请保留状态目录后排查。",
         ErrorCode::ReadOnly => "当前状态目录只读，无法修改任务。",
@@ -841,6 +1051,9 @@ pub fn error_code(error: &CoreError) -> String {
         .filter(|status| (100..=599).contains(status))
     {
         code.push_str(&format!(" · HTTP {status}"));
+    }
+    if let Some(native_code) = error.native_code {
+        code.push_str(&format!(" · FFmpeg {native_code}"));
     }
     code
 }
@@ -924,6 +1137,9 @@ mod tests {
                 self.controlled.store(true, Ordering::SeqCst);
                 (id, Ok(()))
             })
+        }
+        fn avatar(self, _: String) -> SessionFuture<Result<CoverBytes>> {
+            Box::pin(async move { Err(CoreError::new(ErrorCode::Transport, "offline fixture")) })
         }
     }
     fn fixture() -> (FixtureSession, mpsc::Receiver<&'static str>) {
@@ -1124,7 +1340,88 @@ mod tests {
 
     #[test]
     fn output_requires_absolute_path() {
-        assert!(validate_output(PathBuf::from("relative/downloads")).is_err());
+        assert!(validate_output(Path::new("relative/downloads")).is_err());
+    }
+
+    #[test]
+    fn reveal_uses_recorded_file_then_existing_parent_without_creating_history_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("实际 保存目录");
+        std::fs::create_dir(&directory).unwrap();
+        let file = directory.join("第 1 集.mp4");
+        std::fs::write(&file, []).unwrap();
+        assert_eq!(
+            recorded_location(&file, true).unwrap(),
+            (file.as_path(), true)
+        );
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(
+            recorded_location(&file, true).unwrap(),
+            (directory.as_path(), false)
+        );
+        std::fs::remove_dir(&directory).unwrap();
+        let result = recorded_location(&file, true).map(|_| ());
+        let Outcome::LocationFailed { path, error } = location_outcome(file.clone(), result) else {
+            panic!("missing history directory should report its recorded path");
+        };
+        assert_eq!(path, file);
+        assert_eq!(
+            error_message(&error),
+            "文件或目录已不存在，无法打开所在位置。"
+        );
+        assert!(!directory.exists());
+    }
+
+    #[test]
+    fn opening_default_creates_missing_directories_but_not_over_a_file() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("默认 下载").join("新目录");
+        create_output_directory(&directory).unwrap();
+        assert!(directory.is_dir());
+        let file = directory.join("已有文件");
+        std::fs::write(&file, b"keep").unwrap();
+        assert!(create_output_directory(&file.join("child")).is_err());
+        assert_eq!(std::fs::read(file).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn remux_failure_reports_the_stage_and_native_code_not_missing_libraries() {
+        let mut error = CoreError::new(ErrorCode::Remux, "packet-copy output packet");
+        error.native_code = Some(-22);
+        assert_eq!(error_message(&error), "封装失败：无法写入 MP4 容器。");
+        assert_eq!(error_code(&error), "错误码 Remux · FFmpeg -22");
+    }
+
+    #[test]
+    fn admission_failure_reports_stage_original_part_and_safe_cause() {
+        for (operation, cause) in [
+            ("stream host is not allowed", "媒体流地址不符合安全要求"),
+            ("stream URL malformed", "媒体流地址格式无效"),
+            ("DASH segment URL missing", "未返回完整可下载的媒体流"),
+            (
+                "output directory must be absolute",
+                "保存目录必须是绝对路径",
+            ),
+            (
+                "selection does not match quality catalog",
+                "与画质数据不匹配",
+            ),
+        ] {
+            let error = CoreError::new(ErrorCode::InvalidInput, operation);
+            let message =
+                AdmissionFailure::new(AdmissionStage::Preparing, Some(7), &error).message();
+            assert!(message.starts_with("第 7 部分：准备媒体失败。"));
+            assert!(message.contains(cause), "{message}");
+            assert!(message.contains("错误码 InvalidInput"));
+        }
+
+        let mut unknown = CoreError::new(ErrorCode::InvalidInput, "stream host is not allowed");
+        unknown.operation.push_str(" https://secret.invalid/cookie");
+        let message = AdmissionFailure::new(AdmissionStage::Enqueue, None, &unknown).message();
+        assert!(message.starts_with("加入下载队列失败。输入无效"));
+        assert!(message.contains("错误码 InvalidInput"));
+        assert!(!message.contains("secret"));
+        assert!(!message.contains("不符合安全要求"));
     }
 
     #[test]

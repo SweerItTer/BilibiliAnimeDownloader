@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod backend;
+mod icons;
 mod isolation;
 mod native;
 mod prefs;
@@ -290,7 +291,7 @@ fn main() {
     let (restart_tx, restart_rx) = std::sync::mpsc::channel();
     // The window owns the bridge, while main keeps the worker join handle.
     let (owner_tx, owner_rx) = std::sync::mpsc::sync_channel(1);
-    Application::new().run(move |cx| {
+    Application::new().with_assets(icons::Icons).run(move |cx| {
         gpui_component::set_locale("zh-CN");
         gpui_component::init(cx);
         let options = WindowOptions {

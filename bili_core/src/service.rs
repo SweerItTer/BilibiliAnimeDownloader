@@ -237,6 +237,11 @@ impl Core {
         self.ensure_open()?;
         self.inner.api.cover(request).await
     }
+    /// Fetches a Bilibili account avatar using the cover image policy.
+    pub async fn avatar(&self, url: String) -> Result<CoverBytes> {
+        self.ensure_open()?;
+        self.inner.api.cover(CoverRequest { url }).await
+    }
     async fn active_api(&self) -> Result<Api> {
         self.ensure_open()?;
         // Capture the selected jar while holding the auth transaction lock;

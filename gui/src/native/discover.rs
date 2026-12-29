@@ -1,30 +1,33 @@
 //! Link resolution and native download configuration.
 use super::{
-    widgets::{action_button, heading, Palette},
+    widgets::{action_button, Palette},
     App, Page,
 };
 use crate::{
-    backend::{
-        self, AdmissionReceipt, AdmissionRequest, Operation, Outcome, PrepareInput, PreparedItem,
-    },
+    backend::{self, AdmissionRequest, Operation, Outcome, PrepareInput, PreparedItem},
+    icons::glyph,
     prefs::{parse_download_threads, sanitize_download_rate, DOWNLOAD_THREADS_ERROR},
 };
 use bili_core::{
     AuthSnapshot, Availability, BatchSettings, ContentRef, CoreError, DownloadContext,
     DownloadSelection, ErrorCode, JobId, MergePolicy, Part, PartRef, QualityCatalog,
-    SearchCategory, SidecarPolicy, SourceProject, SubtitleSelection,
+    SearchCategory, SidecarPolicy, SourceProject, SubtitleFormat, SubtitleSelection,
 };
 use gpui::{
-    div, point, prelude::*, px, Context, Div, ElementId, Entity, KeyDownEvent, PathPromptOptions,
-    ScrollHandle, SharedString, Stateful, Window,
+    div, point, prelude::*, px, AnyElement, Context, Corner, Div, ElementId, Entity, FocusHandle,
+    Focusable, KeyDownEvent, PathPromptOptions, ScrollHandle, SharedString, Stateful, Window,
 };
 use gpui_component::{
+    button::Button,
+    dialog::Dialog,
     input::{Input, InputEvent, InputState},
+    menu::{DropdownMenu, PopupMenuItem},
+    radio::Radio,
     scroll::Scrollbar,
     select::{Select, SelectEvent, SelectItem, SelectState},
     switch::Switch,
     tooltip::Tooltip,
-    Disableable,
+    Disableable, WindowExt,
 };
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -308,7 +311,7 @@ struct Config {
     sidecars: SidecarPolicy,
     account: Account,
     catalog_profile: Option<String>,
-    receipts: Vec<AdmissionReceipt>,
+    receipts: HashSet<JobId>,
     admitted: HashSet<PartRef>,
     message: Option<String>,
 }
@@ -344,7 +347,7 @@ impl Config {
             sidecars: SidecarPolicy::default(),
             account: Account::Current,
             catalog_profile: None,
-            receipts: Vec::new(),
+            receipts: HashSet::new(),
             admitted: HashSet::new(),
             message: None,
         }
@@ -444,6 +447,16 @@ impl Config {
         })
     }
 
+    fn record_admission(&mut self, id: JobId, part: &PartRef) {
+        for row in &mut self.rows {
+            if row.selected.remove(part) && row.selected.is_empty() {
+                row.fulfilled = true;
+            }
+        }
+        self.admitted.insert(part.clone());
+        self.receipts.insert(id);
+    }
+
     fn requests(
         &self,
         profile: Option<String>,
@@ -518,6 +531,10 @@ impl Config {
 }
 
 pub(super) struct DiscoverView {
+    open: bool,
+    resolved: bool,
+    admitted_count: Option<usize>,
+    resolved_focus: FocusHandle,
     directory: Entity<InputState>,
     rate: Entity<InputState>,
     threads: Entity<InputState>,
@@ -559,6 +576,10 @@ impl DiscoverView {
             .detach();
         }
         Self {
+            open: false,
+            resolved: false,
+            admitted_count: None,
+            resolved_focus: cx.focus_handle(),
             directory,
             rate,
             threads,
@@ -577,16 +598,199 @@ impl DiscoverView {
 }
 
 impl App {
+    pub(super) fn new_download_open(&self) -> bool {
+        self.discover.open
+    }
+
+    pub(super) fn show_new_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Downloads || self.closing || window.has_active_dialog(cx) {
+            return;
+        }
+        self.discover.admitted_count = None;
+        self.open_download_dialog(window, cx);
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            if let Some(input) = clipboard_download_input(&text) {
+                self.download_link.update(cx, |field, cx| {
+                    field.set_value(input.to_owned(), window, cx);
+                });
+                self.resolve_download(input, false, cx);
+            }
+        }
+        let app = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            if let Some(app) = app.upgrade() {
+                let app = app.read(cx);
+                if app.discover.open && !app.discover.resolved && !app.confirming_close {
+                    app.download_link.read(cx).focus_handle(cx).focus(window);
+                }
+            }
+        });
+    }
+
+    fn open_download_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.discover.open {
+            return;
+        }
+        self.discover.open = true;
+        self.queued_clipboard = None;
+        let app = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let Some(app) = app.upgrade() else {
+                return dialog;
+            };
+            app.update(cx, |app, cx| app.download_dialog(dialog, window, cx))
+        });
+        cx.notify();
+    }
+
+    fn download_dialog(&self, dialog: Dialog, window: &Window, cx: &mut Context<Self>) -> Dialog {
+        let p = self.palette();
+        let close = cx.weak_entity();
+        let dismissible = self.download_dialog_dismissible();
+        dialog
+            .title(
+                row()
+                    .justify_between()
+                    .child("新建下载")
+                    .when(dismissible, |title| {
+                        title.child(
+                            action(
+                                cx,
+                                p,
+                                "download-close",
+                                "",
+                                false,
+                                true,
+                                |app, window, cx| app.close_download_dialog(window, cx),
+                            )
+                            .min_h(px(24.))
+                            .w(px(24.))
+                            .px_0()
+                            .child(glyph("icons/close.svg", p.text))
+                            .tooltip(|window, cx| Tooltip::new("关闭").build(window, cx)),
+                        )
+                    }),
+            )
+            .w(px(560.).min(window.viewport_size().width - px(48.)))
+            .margin_top(px(24.))
+            .p_4()
+            .bg(p.canvas)
+            .text_color(p.text)
+            .overlay_closable(false)
+            .keyboard(dismissible)
+            .close_button(false)
+            .on_ok(|_, _, _| false)
+            .on_close(move |_, _, cx| {
+                let _ = close.update(cx, |app, cx| app.reset_download_dialog(cx));
+            })
+            .child(if self.discover.resolved {
+                self.render_config(window, p, cx)
+            } else {
+                self.render_download_input(p, cx)
+            })
+    }
+
+    fn download_dialog_dismissible(&self) -> bool {
+        !(self.pending && self.discover.submitting) && !self.native_picker_open
+    }
+
+    fn close_download_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.discover.open && !self.confirming_close && self.download_dialog_dismissible() {
+            self.reset_download_dialog(cx);
+            window.close_dialog(cx);
+        }
+    }
+
+    pub(super) fn finish_new_download(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A quit confirmation can be above New on the dialog stack. Leave it
+        // alone; if the user returns, collect will close New on the next pass.
+        if self.discover.open
+            && self.discover.admitted_count.is_some()
+            && !self.closing
+            && !self.confirming_close
+            && self.download_dialog_dismissible()
+        {
+            self.close_download_dialog(window, cx);
+            self.queue.reveal_admission();
+            self.open_downloads(cx);
+        }
+    }
+
+    fn reset_download_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.discover.request.is_some() {
+            self.cancel(cx);
+            // Reject a late result even when the backend cannot be interrupted.
+            self.discover.cancelled = true;
+        }
+        if self.discover.resolved {
+            self.save_config_draft(cx);
+            if let Some(config) = &mut self.discover.config {
+                config.save_default = false;
+                config.message = None;
+            }
+        }
+        self.discover.open = false;
+        self.discover.resolved = false;
+        self.discover.message = None;
+        self.discover.retry = None;
+        self.discover
+            .config_scroll
+            .set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    fn render_download_input(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let enabled = self.discover_available();
+        column()
+            .gap_3()
+            .child(Input::new(&self.download_link).disabled(!enabled))
+            .child(self.render_discover_status(p, cx))
+            .child(
+                row()
+                    .justify_end()
+                    .child(action(
+                        cx,
+                        p,
+                        "config-back",
+                        "取消",
+                        false,
+                        true,
+                        |app, window, cx| {
+                            app.close_download_dialog(window, cx);
+                        },
+                    ))
+                    .child(action(
+                        cx,
+                        p,
+                        "config-resolve",
+                        "解析链接",
+                        true,
+                        enabled && !self.download_link.read(cx).value().trim().is_empty(),
+                        |app, _, cx| {
+                            let link = app.download_link.read(cx).value();
+                            app.resolve_download(&link, false, cx);
+                        },
+                    )),
+            )
+    }
+
     pub(super) fn discover_available(&self) -> bool {
         self.ready && !self.pending && !self.closing && self.awaiting_snapshot.is_empty()
     }
 
     pub(super) fn resolve_download(&mut self, text: &str, clipboard: bool, cx: &mut Context<Self>) {
-        let input = text.trim();
-        if input.is_empty() {
+        let input = if clipboard {
+            let Some(input) = clipboard_download_input(text) else {
+                return;
+            };
+            input
+        } else {
+            text.trim()
+        };
+        if input.is_empty() || (self.discover.open && clipboard) {
             return;
         }
-        if !self.discover_available() {
+        if !self.discover_available() || self.page != Page::Downloads {
             if clipboard {
                 self.queued_clipboard = Some(input.to_owned());
             }
@@ -606,6 +810,7 @@ impl App {
             return;
         }
         self.discover.cancelled = false;
+        self.discover.admitted_count = None;
         self.discover.retry = None;
         self.discover.message = None;
         self.request(request.clone().operation(), cx);
@@ -621,6 +826,8 @@ impl App {
         d.cancelled = d.request.is_some() || d.submitting;
         if matches!(d.request, Some(ReadRequest::Detail { .. })) {
             d.request = None;
+        }
+        if d.cancelled && !d.submitting {
             d.message = Some("已取消，保留原有内容。".to_owned());
         }
     }
@@ -635,10 +842,12 @@ impl App {
         let request = d.request.take();
         d.default_pending = None;
         let submitting = std::mem::take(&mut d.submitting);
+        if std::mem::take(&mut d.cancelled) && !submitting {
+            return true;
+        }
         if request.is_none() && !submitting {
             return false;
         }
-        d.cancelled = false;
         if error.code == ErrorCode::InvalidInput
             && matches!(
                 request,
@@ -659,7 +868,7 @@ impl App {
         if error.code != ErrorCode::Cancelled {
             d.retry = request;
         }
-        matches!(self.page, Page::Downloads | Page::NewDownload)
+        self.page == Page::Downloads
     }
 
     pub(super) fn discover_outcome(
@@ -676,7 +885,7 @@ impl App {
                     return None;
                 }
                 if item.parts.is_empty() {
-                    self.error = Some("此内容暂无可下载分集。".to_owned());
+                    d.message = Some("此内容暂无可下载分集。".to_owned());
                     return None;
                 }
                 let category = item
@@ -720,9 +929,6 @@ impl App {
                     }
                 }
                 if !refresh {
-                    if self.page == Page::NewDownload {
-                        self.save_config_draft(cx);
-                    }
                     let d = &mut self.discover;
                     let intent = Config::intent(&items);
                     let reuse = d
@@ -761,7 +967,13 @@ impl App {
                         });
                     }
                     d.config_scroll.set_offset(point(px(0.), px(0.)));
-                    self.navigate(Page::NewDownload, cx);
+                    if !self.confirming_close && !self.closing {
+                        self.discover.resolved = true;
+                        self.download_link
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                        self.open_download_dialog(window, cx);
+                        self.discover.resolved_focus.focus(window);
+                    }
                 }
                 if let Some(config) = self.discover.config.as_mut() {
                     let verification_required = !refresh
@@ -787,11 +999,15 @@ impl App {
                 cancelled,
                 error,
             } => {
+                if !std::mem::take(&mut d.submitting) {
+                    return None;
+                }
                 d.cancelled = false;
                 d.request = None;
-                d.submitting = false;
                 let default = d.default_pending.take();
                 let count = receipts.len();
+                // These are admission results, not the subsequent download outcome.
+                d.admitted_count = (count > 0 && !cancelled && error.is_none()).then_some(count);
                 self.awaiting_snapshot.extend(
                     receipts
                         .iter()
@@ -806,25 +1022,16 @@ impl App {
                 let d = &mut self.discover;
                 if let Some(config) = &mut d.config {
                     for receipt in receipts {
-                        let part = &receipt.plan.part;
-                        for row in &mut config.rows {
-                            if row.selected.remove(part) && row.selected.is_empty() {
-                                row.fulfilled = true;
-                            }
-                        }
-                        config.admitted.insert(part.clone());
-                        if !config.receipts.iter().any(|old| old.id == receipt.id) {
-                            config.receipts.push(receipt);
-                        }
+                        config.record_admission(receipt.id, &receipt.plan.part);
                     }
-                    config.message = Some(if cancelled || error.is_some() {
-                        format!("已添加 {count} 项。未添加的分集保留，可继续提交。")
+                    config.message = if count > 0 && (cancelled || error.is_some()) {
+                        Some(format!("已添加 {count} 项；未添加的分集保留，可继续提交。"))
+                    } else if cancelled {
+                        Some("已取消，未创建新任务。".into())
                     } else {
-                        format!("已添加 {count} 项到下载队列。")
-                    });
-                    if let Some(error) = error {
-                        d.message = Some(backend::error_message(&error));
-                    }
+                        None
+                    };
+                    d.message = error.map(|error| error.message());
                 }
             }
             other => return Some(other),
@@ -918,7 +1125,7 @@ impl App {
         self.discover.default_pending = default.filter(|_| self.pending);
     }
 
-    pub(super) fn save_config_draft(&mut self, cx: &mut Context<Self>) {
+    fn save_config_draft(&mut self, cx: &mut Context<Self>) {
         let d = &mut self.discover;
         if let Some(config) = &mut d.config {
             config.directory = d.directory.read(cx).value().to_string();
@@ -931,7 +1138,7 @@ impl App {
 }
 
 impl App {
-    pub(super) fn render_config(&self, window: &Window, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn render_config(&self, window: &Window, p: Palette, cx: &mut Context<Self>) -> Div {
         let d = &self.discover;
         let Some(config) = &d.config else {
             return div();
@@ -942,133 +1149,103 @@ impl App {
         let directory = d.directory.read(cx).value();
         let path_ok = std::path::Path::new(directory.as_ref()).is_absolute();
         let rate = rate_value(d.rate.read(cx).value().as_ref());
-        let threads_valid = effective_download_threads(
+        let threads = effective_download_threads(
             d.threads.read(cx).value().as_ref(),
             self.prefs.default_download_threads,
-        )
-        .is_some();
+        );
         let count = config.chosen_count();
-        let mut accounts = row()
-            .child(action(
-                cx,
-                p,
-                "config-current",
-                "跟随当前账号",
-                config.account == Account::Current,
-                enabled,
-                |app, _, cx| app.choose_batch_account(Account::Current, cx),
-            ))
-            .child(action(
-                cx,
-                p,
-                "config-anonymous",
-                "匿名",
-                config.account == Account::Anonymous,
-                enabled,
-                |app, _, cx| app.choose_batch_account(Account::Anonymous, cx),
-            ));
-        if let Some(auth) = auth {
-            accounts =
-                accounts.children(auth.profiles.iter().enumerate().map(|(index, profile)| {
-                    let account = Account::Profile(profile.id.clone());
-                    action(
-                        cx,
-                        p,
-                        ("config-profile", index),
-                        profile.account.name.clone(),
-                        config.account == account,
-                        enabled,
-                        move |app, _, cx| app.choose_batch_account(account.clone(), cx),
-                    )
-                }));
-        }
-        let advanced = panel(p)
-            .flex_shrink_0()
-            .child(
-                action(cx, p, "config-advanced", "", false, true, |app, _, cx| {
-                    if let Some(config) = &mut app.discover.config {
-                        config.advanced = !config.advanced;
-                        cx.notify();
-                    }
-                })
-                .w_full()
-                .gap_2()
-                .justify_between()
-                .child(div().flex_shrink_0().child("高级配置"))
-                .when(!config.advanced, |el| {
-                    if !threads_valid {
-                        return el.child(warning(DOWNLOAD_THREADS_ERROR, p));
-                    }
-                    let limit = match rate {
-                        Some(0.0) => "不限速".to_owned(),
-                        Some(value) => format!("限速 {} {}", value, config.rate_unit.label()),
-                        None => "限速无效".to_owned(),
-                    };
-                    // The output directory lives in the main window's status bar (v2 design), not here.
-                    el.child(
-                        muted(limit, p)
-                            .min_w_0()
-                            .flex_1()
-                            .whitespace_nowrap()
-                            .text_right()
-                            .text_ellipsis(),
-                    )
-                })
-                .child(muted(if config.advanced { "˅" } else { "›" }, p).flex_shrink_0()),
+        let accounts = |cx: &mut Context<Self>| {
+            let mut accounts = row()
+                .child(action(
+                    cx,
+                    p,
+                    "config-current",
+                    "跟随当前账号",
+                    config.account == Account::Current,
+                    enabled,
+                    |app, _, cx| app.choose_batch_account(Account::Current, cx),
+                ))
+                .child(action(
+                    cx,
+                    p,
+                    "config-anonymous",
+                    "匿名",
+                    config.account == Account::Anonymous,
+                    enabled,
+                    |app, _, cx| app.choose_batch_account(Account::Anonymous, cx),
+                ));
+            if let Some(auth) = auth {
+                accounts =
+                    accounts.children(auth.profiles.iter().enumerate().map(|(index, profile)| {
+                        let account = Account::Profile(profile.id.clone());
+                        action(
+                            cx,
+                            p,
+                            ("config-profile", index),
+                            profile.account.name.clone(),
+                            config.account == account,
+                            enabled,
+                            move |app, _, cx| app.choose_batch_account(account.clone(), cx),
+                        )
+                    }));
+            }
+            accounts
+        };
+        let advanced = action(cx, p, "config-advanced", "", false, true, |app, _, cx| {
+            if let Some(config) = &mut app.discover.config {
+                config.advanced = !config.advanced;
+                if config.advanced {
+                    app.discover.config_scroll.scroll_to_top_of_item(1);
+                } else {
+                    app.discover.config_scroll.set_offset(point(px(0.), px(0.)));
+                }
+                cx.notify();
+            }
+        })
+        .w_full()
+        .flex_shrink_0()
+        .gap_2()
+        .justify_between()
+        .child(div().flex_shrink_0().child("高级配置"))
+        .when(!config.advanced, |el| {
+            let limit = match rate {
+                Some(0.0) => "不限速".to_owned(),
+                Some(value) => format!("限速 {} {}", value, config.rate_unit.label()),
+                None => "限速无效".to_owned(),
+            };
+            let threads = threads
+                .map(|value| format!("{value} 线程"))
+                .unwrap_or_else(|| "线程数无效".to_owned());
+            el.child(
+                muted(format!("{limit} · {threads}"), p)
+                    .min_w_0()
+                    .flex_1()
+                    .whitespace_nowrap()
+                    .text_right()
+                    .text_ellipsis(),
             )
-            .when(config.advanced, |el| {
-                el.child(
-                    row()
-                        .child("限速")
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .w(px(104.))
-                                        .child(Input::new(&d.rate).disabled(!enabled)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(96.))
-                                        .child(Select::new(&d.rate_unit).disabled(!enabled)),
-                                ),
-                        )
-                        .child(muted("0 = 不限", p))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child("下载线程数")
-                                .child(
-                                    div()
-                                        .w(px(100.))
-                                        .child(Input::new(&d.threads).disabled(!enabled)),
-                                ),
-                        ),
-                )
-                .when(rate.is_none(), |el| {
-                    el.child(warning(
-                        format!("请输入 0–{MAX_RATE_VALUE} 之间的数字。"),
-                        p,
-                    ))
-                })
-                .when(!threads_valid, |el| {
-                    el.child(warning(DOWNLOAD_THREADS_ERROR, p))
-                })
-                .child(
-                    row()
-                        .child("保存到")
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&d.directory).disabled(!enabled)),
-                        )
-                        .child(action(
+        })
+        .child(glyph(
+            if config.advanced {
+                "icons/chevron-down.svg"
+            } else {
+                "icons/chevron-right.svg"
+            },
+            p.muted,
+        ));
+        let destination = column()
+            .flex_shrink_0()
+            .gap_2()
+            .child(
+                form_row("保存到")
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&d.directory).disabled(!enabled)),
+                    )
+                    .child(
+                        action(
                             cx,
                             p,
                             "config-pick-dir",
@@ -1076,80 +1253,138 @@ impl App {
                             false,
                             enabled && !self.native_picker_open,
                             |app, window, cx| app.pick_config_directory(window, cx),
+                        )
+                        .h_8()
+                        .min_h_8()
+                        .flex_shrink_0(),
+                    ),
+            )
+            .when(!path_ok, |el| {
+                el.child(warning("请输入绝对路径。", p).ml(px(FORM_CONTROL_OFFSET)))
+            })
+            .child(
+                Switch::new("config-default-dir")
+                    .ml(px(FORM_CONTROL_OFFSET))
+                    .label("设为此分类默认路径")
+                    .checked(config.save_default)
+                    .disabled(
+                        !enabled
+                            || common_category(config.rows.iter().map(|row| row.prepared.category))
+                                .is_none(),
+                    )
+                    .on_click(cx.listener(|app, checked, _, cx| {
+                        if let Some(config) = &mut app.discover.config {
+                            config.save_default = *checked;
+                            cx.notify();
+                        }
+                    })),
+            );
+        let advanced_fields = config.advanced.then(|| {
+            column()
+                .gap_2()
+                .child(
+                    form_row("限速")
+                        .child(
+                            div()
+                                .w(px(104.))
+                                .child(Input::new(&d.rate).disabled(!enabled)),
+                        )
+                        .child(
+                            div()
+                                .w(px(96.))
+                                .child(Select::new(&d.rate_unit).disabled(!enabled)),
+                        )
+                        .child(muted("0 = 不限速", p)),
+                )
+                .when(rate.is_none(), |el| {
+                    el.child(
+                        warning(format!("请输入 0–{MAX_RATE_VALUE} 之间的数字。"), p)
+                            .ml(px(FORM_CONTROL_OFFSET)),
+                    )
+                })
+                .child(
+                    form_row("下载线程数")
+                        .child(
+                            div()
+                                .w(px(104.))
+                                .child(Input::new(&d.threads).disabled(!enabled)),
+                        )
+                        .child(muted(
+                            format!("默认 {} 线程", self.prefs.default_download_threads),
+                            p,
                         )),
                 )
-                .when(!path_ok, |el| el.child(warning("请输入绝对路径。", p)))
+                .when(threads.is_none(), |el| {
+                    el.child(warning(DOWNLOAD_THREADS_ERROR, p).ml(px(FORM_CONTROL_OFFSET)))
+                })
+                .child(destination)
                 .child(
-                    Switch::new("config-default-dir")
-                        .label("设为此分类默认路径")
-                        .checked(config.save_default)
-                        .disabled(
-                            !enabled
-                                || common_category(
-                                    config.rows.iter().map(|row| row.prepared.category),
-                                )
-                                .is_none(),
+                    form_row("附件")
+                        .child(
+                            Switch::new("config-subtitles")
+                                .label("字幕")
+                                .checked(config.sidecars.subtitles != SubtitleSelection::None)
+                                .disabled(!enabled)
+                                .on_click(cx.listener(|app, checked, _, cx| {
+                                    if let Some(config) = &mut app.discover.config {
+                                        config.sidecars.subtitles = if *checked {
+                                            SubtitleSelection::All
+                                        } else {
+                                            SubtitleSelection::None
+                                        };
+                                        cx.notify();
+                                    }
+                                })),
                         )
-                        .on_click(cx.listener(|app, checked, _, cx| {
-                            if let Some(config) = &mut app.discover.config {
-                                config.save_default = *checked;
-                                cx.notify();
-                            }
-                        })),
+                        .child(
+                            Switch::new("config-danmaku")
+                                .label("弹幕")
+                                .checked(config.sidecars.danmaku)
+                                .disabled(!enabled)
+                                .on_click(cx.listener(|app, checked, _, cx| {
+                                    if let Some(config) = &mut app.discover.config {
+                                        config.sidecars.danmaku = *checked;
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
                 )
-            });
-        let options = panel(p)
-            .child(
-                row()
-                    .child(action(
-                        cx,
-                        p,
-                        "config-subtitles",
-                        marked("字幕", config.sidecars.subtitles != SubtitleSelection::None),
-                        config.sidecars.subtitles != SubtitleSelection::None,
-                        enabled,
-                        |app, _, cx| {
-                            if let Some(config) = &mut app.discover.config {
-                                config.sidecars.subtitles =
-                                    if config.sidecars.subtitles == SubtitleSelection::None {
-                                        SubtitleSelection::All
-                                    } else {
-                                        SubtitleSelection::None
-                                    };
-                            }
-                            cx.notify();
-                        },
-                    ))
-                    .child(action(
-                        cx,
-                        p,
-                        "config-danmaku",
-                        marked("弹幕", config.sidecars.danmaku),
-                        config.sidecars.danmaku,
-                        enabled,
-                        |app, _, cx| {
-                            if let Some(config) = &mut app.discover.config {
-                                config.sidecars.danmaku = !config.sidecars.danmaku;
-                            }
-                            cx.notify();
-                        },
-                    )),
-            )
-            .child("下载账号")
-            .child(accounts)
-            .child(
-                row()
-                    .child(action(
-                        cx,
-                        p,
-                        "config-recheck",
-                        "重新检查画质",
-                        false,
-                        enabled,
-                        |app, _, cx| app.refresh_config(cx),
-                    ))
-                    .when_some(account_issue, |el, message| el.child(warning(message, p))),
-            );
+                .when(config.sidecars.subtitles != SubtitleSelection::None, |el| {
+                    el.child(
+                        form_row("字幕格式").children(
+                            [
+                                (SubtitleFormat::Srt, "config-subtitle-srt", "SRT"),
+                                (SubtitleFormat::Ass, "config-subtitle-ass", "ASS"),
+                            ]
+                            .into_iter()
+                            .map(|(format, id, label)| {
+                                Radio::new(id)
+                                    .label(label)
+                                    .checked(config.sidecars.subtitle_format == format)
+                                    .disabled(!enabled)
+                                    .on_click(cx.listener(move |app, _, _, cx| {
+                                        if let Some(config) = &mut app.discover.config {
+                                            config.sidecars.subtitle_format = format;
+                                            cx.notify();
+                                        }
+                                    }))
+                            }),
+                        ),
+                    )
+                })
+                .child("下载账号")
+                .child(accounts(cx))
+                .child(action(
+                    cx,
+                    p,
+                    "config-recheck",
+                    "重新检查画质",
+                    false,
+                    enabled,
+                    |app, _, cx| app.refresh_config(cx),
+                ))
+                .into_any_element()
+        });
         let mut content = column().gap_3();
         if config.rows.len() > 1 {
             let qualities = config
@@ -1158,7 +1393,8 @@ impl App {
                 .flat_map(ConfigRow::qualities)
                 .collect::<BTreeSet<_>>();
             content = content.child(
-                panel(p)
+                column()
+                    .gap_2()
                     .child("批量画质")
                     .child(row().children(qualities.into_iter().rev().enumerate().map(
                         |(index, quality)| {
@@ -1198,88 +1434,65 @@ impl App {
                 item.selected.is_empty() || item.quality.is_some_and(|id| qualities.contains(&id));
             content = content.child(self.config_row(index, item, config, qualities, p, cx));
         }
-        content = content.child(options);
-        if !config.receipts.is_empty() {
-            content = content.child(
-                panel(p)
-                    .child("已添加")
-                    .children(config.receipts.iter().map(|receipt| {
-                        column()
-                            .child(format!(
-                                "{} · {}",
-                                receipt.plan.title,
-                                config.label(receipt.plan.video.quality)
-                            ))
-                            .child(muted(
-                                format!(
-                                    "{} · {}",
-                                    receipt.plan.video.codec,
-                                    receipt.plan.destination.display()
-                                ),
-                                p,
-                            ))
-                    })),
-            );
-        }
         let can_submit = enabled
             && count > 0
             && valid
             && account_issue.is_none()
             && path_ok
             && rate.is_some()
-            && threads_valid;
+            && threads.is_some();
         column()
-            .flex_1()
+            .track_focus(&d.resolved_focus)
+            .h(px(376.).min(window.viewport_size().height - px(144.)))
             .min_h_0()
             .w_full()
-            .max_w(px(520.))
-            .mx_auto()
             .font(gpui::Font {
                 features: TABULAR_NUMERALS.clone(),
                 ..window.text_style().font()
             })
-            .gap_3()
-            .child(
-                column()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .child(heading("新建下载", p))
-                    .when_some(config.message.clone(), |el, message| {
-                        el.child(muted(message, p))
-                    }),
+            .gap_2()
+            .child(scroll(
+                "config-scroll",
+                &d.config_scroll,
+                [content.into_any_element(), advanced.into_any_element()]
+                    .into_iter()
+                    .chain(advanced_fields),
+                p,
+            ))
+            .when_some(
+                account_issue.filter(|_| d.message.is_none()),
+                |el, message| el.child(warning(message, p).flex_shrink_0()),
             )
-            .child(self.discover_status(p, cx))
-            .child(scroll("config-scroll", &d.config_scroll, content, p))
-            .child(advanced)
+            .when_some(config.message.clone(), |el, message| {
+                el.child(muted(message, p).flex_shrink_0())
+            })
+            .when(
+                config.message.is_none() && !config.receipts.is_empty(),
+                |el| {
+                    el.child(
+                        muted(format!("已添加 {} 项", config.receipts.len()), p).flex_shrink_0(),
+                    )
+                },
+            )
+            .child(self.render_discover_status(p, cx).flex_shrink_0())
             .child(
                 row()
                     .justify_end()
                     .flex_shrink_0()
-                    .when(!config.receipts.is_empty(), |el| {
-                        el.child(action(
-                            cx,
-                            p,
-                            "config-downloads",
-                            "查看下载",
-                            count == 0,
-                            enabled,
-                            |app, _, cx| app.open_downloads(cx),
-                        ))
-                    })
                     .child(action(
                         cx,
                         p,
                         "config-back",
                         "取消",
                         false,
-                        enabled,
-                        |app, _, cx| app.open_downloads(cx),
+                        self.download_dialog_dismissible(),
+                        |app, window, cx| app.close_download_dialog(window, cx),
                     ))
                     .child(action(
                         cx,
                         p,
                         "config-submit",
-                        "加入队列",
+                        "下载",
                         true,
                         can_submit,
                         |app, _, cx| app.submit_config(cx),
@@ -1298,21 +1511,40 @@ impl App {
     ) -> Stateful<Div> {
         let enabled = self.discover_available();
         let count = item.selected.len();
-        let mut body = panel(p)
+        let quality_choices = qualities
+            .into_iter()
+            .map(|id| (id, config.label(id), item.quality == Some(id)))
+            .collect::<Vec<_>>();
+        let has_qualities = !quality_choices.is_empty();
+        let app = cx.weak_entity();
+        let mut body = column()
+            .gap_2()
             .id(("config-item", index))
             .child(
-                div()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(item.prepared.item.title.clone()),
+                row()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .line_clamp(2)
+                            .text_ellipsis()
+                            .overflow_hidden()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(item.prepared.item.title.clone()),
+                    )
+                    .child(
+                        muted(
+                            format!(
+                                "{} · 共 {} 集",
+                                category_label(item.prepared.category),
+                                item.prepared.item.parts.len()
+                            ),
+                            p,
+                        )
+                        .flex_shrink_0()
+                        .whitespace_nowrap(),
+                    ),
             )
-            .child(muted(
-                format!(
-                    "{} · 共 {} 集",
-                    category_label(item.prepared.category),
-                    item.prepared.item.parts.len()
-                ),
-                p,
-            ))
             .child(
                 row()
                     .justify_end()
@@ -1476,24 +1708,38 @@ impl App {
                         p,
                     ))
                     .child(
-                        row()
-                            .child("源画质")
-                            .children(qualities.into_iter().enumerate().map(|(choice, id)| {
-                                action(
-                                    cx,
-                                    p,
-                                    ("config-quality", choice),
-                                    config.label(id),
-                                    item.quality == Some(id),
-                                    enabled,
-                                    move |app, _, cx| {
-                                        if let Some(config) = &mut app.discover.config {
-                                            config.rows[index].quality = Some(id);
-                                        }
-                                        cx.notify();
-                                    },
-                                )
-                            })),
+                        Button::new(("config-quality", index))
+                            .label(match item.quality {
+                                Some(id) => format!("画质 {}", config.label(id)),
+                                None => "选择画质".to_owned(),
+                            })
+                            .child(glyph("icons/chevron-down.svg", p.muted))
+                            .disabled(!enabled || !has_qualities)
+                            .dropdown_menu_with_anchor(Corner::TopRight, move |menu, _, _| {
+                                quality_choices
+                                    .iter()
+                                    .fold(menu, |menu, (id, label, checked)| {
+                                        let id = *id;
+                                        let app = app.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(label.clone())
+                                                .checked(*checked)
+                                                .on_click(move |_, _, cx| {
+                                                    let _ = app.update(cx, |app, cx| {
+                                                        if app.discover_available() {
+                                                            if let Some(config) =
+                                                                &mut app.discover.config
+                                                            {
+                                                                config.rows[index].quality =
+                                                                    Some(id);
+                                                            }
+                                                            cx.notify();
+                                                        }
+                                                    });
+                                                }),
+                                        )
+                                    })
+                            }),
                     ),
             );
         if count > 0 {
@@ -1564,12 +1810,27 @@ impl App {
     }
 
     pub(super) fn discover_status(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        if self.discover.open {
+            return div();
+        }
+        self.render_discover_status(p, cx)
+    }
+
+    fn render_discover_status(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let enabled = self.discover_available();
         let d = &self.discover;
         row()
             .flex_shrink_0()
+            .when_some(d.admitted_count, |el, count| {
+                let message = if self.ready && !self.awaiting_snapshot.is_empty() {
+                    format!("已收下 {count} 项，正在同步下载队列…")
+                } else {
+                    format!("已添加 {count} 项到下载队列。")
+                };
+                el.child(muted(message, p))
+            })
             .when_some(d.message.clone(), |el, message| {
-                el.child(warning(message, p))
+                el.child(warning(message, p).w_full())
             })
             .when_some(d.retry.clone(), |el, retry| {
                 el.child(action(
@@ -1598,7 +1859,7 @@ impl App {
                             cx,
                             p,
                             "discover-cancel",
-                            "取消",
+                            "停止",
                             false,
                             !d.cancelled,
                             |app, _, cx| app.cancel(cx),
@@ -1614,14 +1875,23 @@ fn column() -> Div {
 fn row() -> Div {
     div().flex().flex_wrap().items_center().gap_2().min_w_0()
 }
-fn panel(p: Palette) -> Div {
-    column()
+const FORM_LABEL_WIDTH: f32 = 80.;
+const FORM_CONTROL_OFFSET: f32 = FORM_LABEL_WIDTH + 8.;
+
+fn form_row(label: &'static str) -> Div {
+    div()
+        .flex()
+        .items_center()
         .gap_2()
-        .p_3()
-        .rounded_md()
-        .bg(p.surface)
-        .border_1()
-        .border_color(gpui::Rgba { a: 0.12, ..p.muted })
+        .min_h_8()
+        .min_w_0()
+        .child(
+            div()
+                .w(px(FORM_LABEL_WIDTH))
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .child(label),
+        )
 }
 fn muted(text: impl Into<SharedString>, p: Palette) -> Div {
     div().text_sm().text_color(p.muted).child(text.into())
@@ -1644,7 +1914,12 @@ fn action(
     })
 }
 
-fn scroll(id: &'static str, handle: &ScrollHandle, child: Div, p: Palette) -> Div {
+fn scroll(
+    id: &'static str,
+    handle: &ScrollHandle,
+    children: impl IntoIterator<Item = AnyElement>,
+    p: Palette,
+) -> Div {
     let keyboard = handle.clone();
     div()
         .relative()
@@ -1655,6 +1930,9 @@ fn scroll(id: &'static str, handle: &ScrollHandle, child: Div, p: Palette) -> Di
             div()
                 .id(id)
                 .size_full()
+                .flex()
+                .flex_col()
+                .gap_3()
                 .overflow_y_scroll()
                 .track_scroll(handle)
                 .focusable()
@@ -1674,7 +1952,7 @@ fn scroll(id: &'static str, handle: &ScrollHandle, child: Div, p: Palette) -> Di
                     cx.stop_propagation();
                 })
                 .pr_3()
-                .child(child),
+                .children(children),
         )
         .child(Scrollbar::vertical(handle))
 }
@@ -1738,8 +2016,42 @@ fn part_caption(part: &Part) -> String {
     )
 }
 
-fn marked(label: &str, checked: bool) -> String {
-    format!("{} {label}", if checked { "☑" } else { "☐" })
+fn clipboard_download_input(text: &str) -> Option<&str> {
+    let text = text.trim();
+    if text.is_empty()
+        || text.len() > 2048
+        || text
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+    {
+        return None;
+    }
+    let supported = if let Some((scheme, rest)) = text.split_once("://") {
+        // Only check the literal authority here. Core parses and resolves the original link.
+        let host = rest.split(['/', '?', '#']).next()?;
+        scheme.eq_ignore_ascii_case("https")
+            && [
+                "bilibili.com",
+                "www.bilibili.com",
+                "m.bilibili.com",
+                "api.bilibili.com",
+                "passport.bilibili.com",
+                "www.bilibili.tv",
+                "b23.tv",
+            ]
+            .iter()
+            .any(|allowed| host.eq_ignore_ascii_case(allowed))
+    } else if text.starts_with("BV") {
+        bili_core::Bvid::new(text).is_ok()
+    } else {
+        ["av", "ss", "ep"].iter().any(|&prefix| {
+            text.strip_prefix(prefix).is_some_and(|digits| {
+                digits.bytes().all(|b| b.is_ascii_digit())
+                    && digits.parse::<u64>().is_ok_and(|id| id > 0)
+            })
+        })
+    };
+    supported.then_some(text)
 }
 
 fn toggle(selected: &mut HashSet<PartRef>, part: &PartRef) {
@@ -1770,6 +2082,41 @@ fn effective_download_threads(input: &str, default: u16) -> Option<u16> {
 mod tests {
     use super::*;
     use bili_core::{Aid, Cid, MediaItem, RepresentationKey};
+
+    #[test]
+    fn clipboard_download_input_preserves_part_and_rejects_unrelated_text() {
+        let part = "https://www.bilibili.com/video/BV1xx411c7mD?p=2";
+        for input in [
+            part,
+            "HTTPS://B23.TV/abcd",
+            "https://m.bilibili.com/bangumi/play/ep123",
+            "BV1xx411c7mD",
+            "av123",
+            "ss456",
+            "ep789",
+        ] {
+            assert_eq!(
+                clipboard_download_input(&format!(" {input}\n")),
+                Some(input)
+            );
+        }
+        for input in [
+            "",
+            "shared video https://b23.tv/abcd",
+            "http://b23.tv/abcd",
+            "https://b23.tv.evil.test/abcd",
+            "https://b23.tv@evil.test/abcd",
+            "https://evil.test/?host=b23.tv",
+            "https://www.bilibili.com:444/video/av123",
+            "https://www.bilibili.com\\@evil.test/video/av123",
+            "BV1xx411c7!",
+            "av0",
+            "ep+1",
+            "ss18446744073709551616",
+        ] {
+            assert_eq!(clipboard_download_input(input), None, "{input}");
+        }
+    }
 
     #[test]
     fn rate_units_convert_to_optional_bytes_per_second() {
@@ -1898,6 +2245,20 @@ mod tests {
         );
         config.accept(vec![prepared], None, HashSet::new());
         (config, selected)
+    }
+
+    #[test]
+    fn partial_admission_leaves_unadmitted_parts_selected_for_retry() {
+        let (mut config, parts) = two_part_config();
+        let id = JobId::new();
+        config.record_admission(id, &parts[0]);
+        config.record_admission(id, &parts[0]);
+
+        assert_eq!(config.receipts.len(), 1);
+        assert!(config.admitted.contains(&parts[0]));
+        let retry = config.requests(None, 0., "", 4).unwrap();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].selection.part, parts[1]);
     }
 
     #[test]

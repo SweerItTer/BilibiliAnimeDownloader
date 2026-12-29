@@ -2804,11 +2804,13 @@ dependencies = [
  "gpui-component",
  "image",
  "qrcode",
+ "raw-window-handle",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "trash",
+ "windows-sys 0.61.0",
 ]
 
 [[package]]
