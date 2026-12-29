@@ -1,7 +1,8 @@
 //! Shell-owned presentation preferences. Never stores credentials or QR data.
+use bili_core::{CoreError, ErrorCode};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub struct ThemePreset {
     pub id: &'static str,
@@ -145,12 +146,14 @@ pub struct GuiPrefs {
     pub update: bili_core::update::UpdateSettings,
     /// Unix seconds of the last successful or failed check. No credentials.
     pub last_check: u64,
-    /// Process-local destination for an explicitly isolated debugging session.
+    /// Process-local preference file for this launch.
     #[serde(skip)]
     pub(crate) storage_path: Option<PathBuf>,
     /// Explicit private user profiles may opt into the system credential store.
     #[serde(skip)]
     pub(crate) persistent_login: bool,
+    #[serde(skip)]
+    pub(crate) isolated: bool,
 }
 
 impl Default for GuiPrefs {
@@ -182,6 +185,7 @@ impl Default for GuiPrefs {
             last_check: 0,
             storage_path: None,
             persistent_login: false,
+            isolated: false,
         }
     }
 }
@@ -223,43 +227,75 @@ impl GuiPrefs {
         self
     }
 
-    fn file() -> Option<PathBuf> {
-        directories::ProjectDirs::from("", "", "bili")
-            .map(|dirs| dirs.config_dir().join("gui-preferences.json"))
+    pub fn load_portable(path: PathBuf, legacy: Option<(&Path, &Path)>) -> bili_core::Result<Self> {
+        if let Some(mut prefs) = Self::read_file(&path)? {
+            prefs.storage_path = Some(path);
+            prefs.persistent_login = true;
+            return Ok(prefs);
+        }
+        let mut prefs = match legacy {
+            Some((legacy, fallback)) => {
+                let mut prefs = Self::read_file(legacy)?.unwrap_or_default();
+                prefs.output = prefs
+                    .output
+                    .filter(|path| path.is_absolute() && path.as_path() != fallback);
+                prefs.category_output.retain(|_, path| path.is_absolute());
+                prefs
+            }
+            None => Self::default(),
+        };
+        prefs.remember_login = false;
+        prefs.persistent_login = true;
+        prefs.write_file(&path, false)?;
+        prefs.storage_path = Some(path);
+        Ok(prefs)
     }
 
-    pub fn load() -> Self {
-        Self::load_file(Self::file())
-    }
-
-    fn load_file(path: Option<PathBuf>) -> Self {
-        path.and_then(|path| std::fs::read(path).ok())
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .map(GuiPrefs::sanitized)
-            .unwrap_or_default()
+    fn read_file(path: &Path) -> bili_core::Result<Option<Self>> {
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => {
+                return Err(CoreError::new(
+                    ErrorCode::Filesystem,
+                    "read GUI preferences",
+                ))
+            }
+        };
+        let malformed = || CoreError::new(ErrorCode::Corruption, "decode GUI preferences JSON");
+        if bytes
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace())
+            != Some(b'{')
+        {
+            return Err(malformed());
+        }
+        serde_json::from_slice(&bytes)
+            .map(|prefs: Self| Some(prefs.sanitized()))
+            .map_err(|_| malformed())
     }
 
     pub fn load_isolated(path: PathBuf, output: PathBuf) -> Self {
-        let mut prefs = Self::load_file(Some(path.clone()));
+        let mut prefs = Self::read_file(&path).ok().flatten().unwrap_or_default();
         prefs.storage_path = Some(path);
         prefs.output = Some(output);
+        prefs.isolated = true;
         prefs.enforce_isolation();
         prefs
     }
 
-    pub fn load_profile(path: PathBuf, output: PathBuf) -> Self {
-        let mut prefs = Self::load_file(Some(path.clone()));
+    pub fn load_profile(path: PathBuf) -> bili_core::Result<Self> {
+        let mut prefs = Self::read_file(&path)?.unwrap_or_default();
         prefs.storage_path = Some(path);
         prefs.persistent_login = true;
-        if prefs.output.is_none() {
-            prefs.output = Some(output);
-        }
+        prefs.isolated = true;
         prefs.enforce_isolation();
-        prefs
+        Ok(prefs)
     }
 
     pub(crate) fn enforce_isolation(&mut self) {
-        if self.storage_path.is_some() {
+        if self.isolated {
             if !self.persistent_login {
                 self.remember_login = false;
             }
@@ -269,24 +305,41 @@ impl GuiPrefs {
     }
 
     pub fn save(&self) {
-        let Some(path) = self.storage_path.clone().or_else(Self::file) else {
-            return;
-        };
-        let Some(parent) = path.parent() else {
-            return;
-        };
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
+        if self.storage_path.is_some() {
+            if let Err(error) = self.save_checked() {
+                eprintln!("{error}");
+            }
         }
-        let mut persisted = self.clone();
-        persisted.enforce_isolation();
-        let Ok(bytes) = serde_json::to_vec_pretty(&persisted) else {
-            return;
-        };
-        let pending = path.with_extension("json.tmp");
-        if std::fs::write(&pending, bytes).is_ok() {
-            let _ = std::fs::rename(pending, path);
+    }
+
+    pub fn save_checked(&self) -> bili_core::Result<()> {
+        let path = self
+            .storage_path
+            .as_deref()
+            .ok_or_else(|| CoreError::new(ErrorCode::Filesystem, "locate GUI preference file"))?;
+        if self.isolated {
+            let mut persisted = self.clone();
+            persisted.enforce_isolation();
+            persisted.write_file(path, true)
+        } else {
+            self.write_file(path, true)
         }
+    }
+
+    fn write_file(&self, path: &Path, replace: bool) -> bili_core::Result<()> {
+        let save_error = || CoreError::new(ErrorCode::Filesystem, "save GUI preferences");
+        let parent = path.parent().ok_or_else(save_error)?;
+        std::fs::create_dir_all(parent).map_err(|_| save_error())?;
+        let mut pending = tempfile::NamedTempFile::new_in(parent).map_err(|_| save_error())?;
+        serde_json::to_writer_pretty(pending.as_file_mut(), self).map_err(|_| save_error())?;
+        pending.as_file().sync_all().map_err(|_| save_error())?;
+        if replace {
+            pending.persist(path)
+        } else {
+            pending.persist_noclobber(path)
+        }
+        .map_err(|_| save_error())?;
+        Ok(())
     }
 
     pub fn resolved_dark(&self, system_dark: Option<bool>) -> bool {
@@ -328,7 +381,7 @@ mod tests {
         prefs.remember_login = true;
         prefs.update.check_updates = true;
         prefs.update.auto_update = true;
-        prefs.save();
+        prefs.save_checked().unwrap();
         let bytes = std::fs::read(&isolated_file).unwrap();
         let serialized: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert!(serialized.get("storage_path").is_none());
@@ -347,21 +400,93 @@ mod tests {
     fn private_profile_retains_opt_in_login_and_custom_output_across_reopen() {
         let root = tempfile::tempdir().unwrap();
         let file = root.path().join("profile/preferences.json");
-        let output = root.path().join("output");
-        let mut prefs = GuiPrefs::load_profile(file.clone(), output.clone());
+        let mut prefs = GuiPrefs::load_profile(file.clone()).unwrap();
         assert!(!prefs.remember_login);
         prefs.remember_login = true;
         prefs.output = Some(root.path().join("chosen-output"));
-        prefs.save();
+        prefs.save_checked().unwrap();
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(saved["remember_login"], true);
         assert!(saved.get("persistent_login").is_none());
         assert!(saved.get("storage_path").is_none());
-        let restored = GuiPrefs::load_profile(file, output);
+        let restored = GuiPrefs::load_profile(file).unwrap();
         assert!(restored.remember_login);
         assert_eq!(restored.output, prefs.output);
         assert!(!restored.update.check_updates);
+    }
+
+    #[test]
+    fn portable_preferences_import_absolute_outputs_and_keep_portable_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("legacy.json");
+        let legacy_fallback = root.path().join("old AppData/downloads");
+        let source = Some((legacy.as_path(), legacy_fallback.as_path()));
+        let path = root.path().join("data/preferences/gui-preferences.json");
+        let output = root.path().join("old Downloads");
+        let category = root.path().join("old Bangumi");
+        let seeded = GuiPrefs {
+            output: Some(output.clone()),
+            category_output: BTreeMap::from([
+                ("Bangumi".into(), category.clone()),
+                ("Video".into(), "relative".into()),
+            ]),
+            appearance: AppearanceMode::Dark,
+            remember_login: true,
+            update: bili_core::update::UpdateSettings {
+                check_updates: true,
+                allow_pre_release: true,
+                auto_update: true,
+            },
+            ..GuiPrefs::default()
+        };
+        let legacy_bytes = serde_json::to_vec(&seeded).unwrap();
+        std::fs::write(&legacy, &legacy_bytes).unwrap();
+        let mut loaded = GuiPrefs::load_portable(path.clone(), source).unwrap();
+        assert_eq!(loaded.output.as_ref(), Some(&output));
+        assert_eq!(
+            loaded.category_output,
+            BTreeMap::from([("Bangumi".into(), category)])
+        );
+        assert_eq!(loaded.appearance, AppearanceMode::Dark);
+        assert!(!loaded.remember_login);
+        assert_eq!(loaded.update, seeded.update);
+        assert_eq!(std::fs::read(&legacy).unwrap(), legacy_bytes);
+
+        assert_eq!(
+            GuiPrefs::load_portable(path.clone(), source)
+                .unwrap()
+                .output,
+            Some(output)
+        );
+        loaded.output = None;
+        loaded.remember_login = true;
+        loaded.save_checked().unwrap();
+        let loaded = GuiPrefs::load_portable(path, source).unwrap();
+        assert!(loaded.output.is_none());
+        assert!(loaded.remember_login);
+        assert_eq!(loaded.update, seeded.update);
+
+        let legacy_fallback_prefs = GuiPrefs {
+            output: Some(legacy_fallback.clone()),
+            ..seeded
+        };
+        std::fs::write(&legacy, serde_json::to_vec(&legacy_fallback_prefs).unwrap()).unwrap();
+        let loaded = GuiPrefs::load_portable(root.path().join("fresh.json"), source).unwrap();
+        assert!(loaded.output.is_none());
+    }
+
+    #[test]
+    fn malformed_portable_preferences_are_not_replaced_by_legacy_or_defaults() {
+        let root = tempfile::tempdir().unwrap();
+        let legacy = root.path().join("legacy.json");
+        let path = root.path().join("gui-preferences.json");
+        std::fs::write(&legacy, b"{}").unwrap();
+        std::fs::write(&path, b"[]").unwrap();
+        let fallback = root.path().join("downloads");
+        let error = GuiPrefs::load_portable(path.clone(), Some((&legacy, &fallback))).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Corruption);
+        assert_eq!(std::fs::read(&path).unwrap(), b"[]");
     }
 
     #[test]
