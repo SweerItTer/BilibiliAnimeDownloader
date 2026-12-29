@@ -2440,7 +2440,15 @@ mod lifecycle_tests {
         let input = journal
             .owned_file(record.snapshot.id, "resource-0.media")
             .unwrap();
-        std::fs::copy(&source, &input).unwrap();
+        std::fs::copy(&source, &input).unwrap_or_else(|error| {
+            panic!(
+                "copy media fixture {} (file: {}) to {} (parent exists: {}): {error}",
+                source.display(),
+                source.is_file(),
+                input.display(),
+                input.parent().is_some_and(std::path::Path::is_dir),
+            )
+        });
         let (size, digest) = state::file_digest_cancel(&input, &CancellationToken::new()).unwrap();
         state::atomic_json(
             &input.with_extension("media.checkpoint.json"),
