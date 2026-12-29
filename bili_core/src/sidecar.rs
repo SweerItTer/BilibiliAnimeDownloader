@@ -2,12 +2,17 @@
 use crate::{
     api::USER_AGENT,
     cookie::CredentialJar,
-    domain::{ComponentResult, CoreError, ErrorCode, PartRef, SidecarPolicy, SubtitleSelection},
+    domain::{
+        ComponentResult, CoreError, ErrorCode, PartRef, SidecarPolicy, SubtitleFormat,
+        SubtitleSelection,
+    },
 };
 use reqwest::{Client, Url};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
+    fmt::Write as _,
+    future::Future,
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
@@ -352,34 +357,34 @@ pub(crate) async fn download(
     }
     if !matches!(policy.subtitles, SubtitleSelection::None) {
         result.extend(
-            download_subtitles(
+            download_subtitles(part, policy, basename, client, jar, cancel, state_dir).await,
+        );
+    }
+    if policy.danmaku {
+        result.push(
+            download_danmaku(
                 part,
-                &policy.subtitles,
                 basename,
-                client,
-                jar,
+                collect_danmaku(part, client, jar, cancel),
                 cancel,
                 state_dir,
             )
             .await,
         );
     }
-    if policy.danmaku {
-        result.extend(download_danmaku(part, basename, client, jar, cancel, state_dir).await);
-    }
     result
 }
 
 async fn download_subtitles(
     part: &PartRef,
-    policy: &SubtitleSelection,
+    policy: &SidecarPolicy,
     basename: &Path,
     client: &Client,
     jar: &Arc<RwLock<CredentialJar>>,
     cancel: &CancellationToken,
     state_dir: &Path,
 ) -> Vec<ComponentResult> {
-    let new_tracks = match subtitle_view(client, jar, subtitle_api_url(part), cancel).await {
+    let tracks = match subtitle_view(client, jar, subtitle_api_url(part), cancel).await {
         Ok(tracks) => tracks,
         Err(error) => {
             return vec![failed(
@@ -390,12 +395,57 @@ async fn download_subtitles(
             )]
         }
     };
-    let mut tracks = BTreeMap::<String, SubtitleTrack>::new();
-    for track in new_tracks {
-        tracks.insert(track_id(&track), track);
-    }
+    publish_subtitles(
+        part,
+        policy,
+        basename,
+        tracks,
+        |url| bytes(client, jar, url, cancel),
+        cancel,
+        state_dir,
+    )
+    .await
+}
+
+fn subtitle_source(track: &SubtitleTrack) -> Result<(Url, bool), CoreError> {
+    let raw_url = track
+        .subtitle_url
+        .as_deref()
+        .ok_or_else(|| CoreError::new(ErrorCode::Unavailable, "subtitle URL unavailable"))?;
+    let url = transformed_subtitle_url(raw_url)
+        .map_err(|_| CoreError::new(ErrorCode::Corruption, "subtitle URL invalid"))?;
+    let is_ass = match track.format {
+        Some(0) => false,
+        Some(1) => true,
+        Some(_) => {
+            return Err(CoreError::new(
+                ErrorCode::Unavailable,
+                "subtitle format unsupported",
+            ));
+        }
+        None => url
+            .path()
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("ass")),
+    };
+    Ok((url, is_ass))
+}
+
+async fn publish_subtitles<F: Future<Output = Result<Vec<u8>, CoreError>>>(
+    part: &PartRef,
+    policy: &SidecarPolicy,
+    basename: &Path,
+    tracks: Vec<SubtitleTrack>,
+    load: impl Fn(Url) -> F,
+    cancel: &CancellationToken,
+    state_dir: &Path,
+) -> Vec<ComponentResult> {
+    let tracks: BTreeMap<_, _> = tracks
+        .into_iter()
+        .map(|track| (track_id(&track), track))
+        .collect();
     if tracks.is_empty() {
-        return match policy {
+        return match policy.subtitles {
             SubtitleSelection::All => vec![ComponentResult {
                 name: "subtitles".into(),
                 path: None,
@@ -410,272 +460,71 @@ async fn download_subtitles(
             )],
         };
     }
-    let known: Vec<(String, SubtitleTrack)> = tracks
-        .iter()
-        .map(|(id, track)| (id.clone(), track.clone()))
-        .collect();
+    let ext = match policy.subtitle_format {
+        SubtitleFormat::Srt => "srt",
+        SubtitleFormat::Ass => "ass",
+    };
     let mut results = Vec::new();
-    for (identity_id, track) in tracks {
-        let id = safe_label(&identity_id);
+    for (identity_id, track) in &tracks {
+        let id = safe_label(identity_id);
+        let name = format!("subtitle-{id}-{ext}");
         if cancel.is_cancelled() {
-            results.push(failed(
-                format!("subtitle-{id}"),
-                ErrorCode::Cancelled,
-                "sidecar cancelled",
-                0,
-            ));
+            results.push(failed(name, ErrorCode::Cancelled, "sidecar cancelled", 0));
             break;
         }
-        if !selected(policy, &track) {
+        if !selected(&policy.subtitles, track) {
             continue;
         }
-        let Some(raw_url) = track.subtitle_url.as_deref() else {
+        let label = track_label(track);
+        let Some(path) = sidecar_path(basename, &format!(".{label}.{id}.{ext}")) else {
             results.push(failed(
-                format!("subtitle-{id}"),
-                ErrorCode::Unavailable,
-                "subtitle URL unavailable",
+                name,
+                ErrorCode::Filesystem,
+                "sidecar path invalid",
                 0,
             ));
             continue;
         };
-        let Ok(url) = transformed_subtitle_url(raw_url) else {
-            results.push(failed(
-                format!("subtitle-{id}"),
-                ErrorCode::Corruption,
-                "subtitle URL invalid",
-                0,
-            ));
-            continue;
-        };
-        let is_ass = match track.format {
-            Some(0) => false,
-            Some(1) => true,
-            Some(_) => {
-                results.push(failed(
-                    format!("subtitle-{id}"),
-                    ErrorCode::Unavailable,
-                    "subtitle format unsupported",
-                    0,
-                ));
+        let identity = subtitle_identity(part, track, identity_id, ext);
+        match existing_component(&path, &identity, cancel, state_dir).await {
+            Ok(true) => {
+                results.push(component(name, path, 0));
                 continue;
             }
-            None => url.path().to_ascii_lowercase().ends_with(".ass"),
-        };
-        let label = track_label(&track);
-        if is_ass {
-            let Some(path) = sidecar_path(basename, &format!(".{label}.{}.ass", safe_label(&id)))
-            else {
-                results.push(failed(
-                    format!("subtitle-{id}-ass"),
-                    ErrorCode::Filesystem,
-                    "sidecar path invalid",
-                    0,
-                ));
-                continue;
-            };
-            let identity = subtitle_identity(part, &track, &identity_id, "ass");
-            match existing_component(&path, &identity, cancel, state_dir).await {
-                Ok(true) => {
-                    results.push(component(format!("subtitle-{id}-ass"), path, 0));
-                    continue;
-                }
-                Err(error) => {
-                    results.push(ComponentResult {
-                        name: format!("subtitle-{id}-ass"),
-                        path: None,
-                        error: Some(error),
-                        omissions: 0,
-                    });
-                    continue;
-                }
-                Ok(false) => {}
-            }
-            match bytes(client, jar, url, cancel).await {
-                Ok(data) => {
-                    match write_owned_component(path.clone(), data, identity, cancel, state_dir)
-                        .await
-                    {
-                        Ok(()) => results.push(component(format!("subtitle-{id}-ass"), path, 0)),
-                        Err(error) => results.push(ComponentResult {
-                            name: format!("subtitle-{id}-ass"),
-                            path: None,
-                            error: Some(error),
-                            omissions: 0,
-                        }),
-                    }
-                }
-                Err(error) => results.push(ComponentResult {
-                    name: format!("subtitle-{id}-ass"),
+            Err(error) => {
+                results.push(ComponentResult {
+                    name,
                     path: None,
                     error: Some(error),
                     omissions: 0,
-                }),
+                });
+                continue;
             }
-            continue;
+            Ok(false) => {}
         }
-        let Some(raw_path) =
-            sidecar_path(basename, &format!(".{label}.{}.raw.json", safe_label(&id)))
-        else {
-            results.push(failed(
-                format!("subtitle-{id}-raw"),
-                ErrorCode::Filesystem,
-                "sidecar path invalid",
-                0,
-            ));
-            continue;
+        let result = match subtitle_source(track) {
+            Ok((url, is_ass)) => load(url)
+                .await
+                .and_then(|data| convert_subtitle(data, is_ass, policy.subtitle_format)),
+            Err(error) => Err(error),
         };
-        let Some(srt_path) = sidecar_path(basename, &format!(".{label}.{}.srt", safe_label(&id)))
-        else {
-            results.push(failed(
-                format!("subtitle-{id}-srt"),
-                ErrorCode::Filesystem,
-                "sidecar path invalid",
-                0,
-            ));
-            continue;
-        };
-        let raw_identity = subtitle_identity(part, &track, &identity_id, "raw-json");
-        let srt_identity = subtitle_identity(part, &track, &identity_id, "srt");
-        let raw_exists = existing_component(&raw_path, &raw_identity, cancel, state_dir).await;
-        let srt_exists = existing_component(&srt_path, &srt_identity, cancel, state_dir).await;
-        if let Err(error) = &raw_exists {
-            results.push(ComponentResult {
-                name: format!("subtitle-{id}-raw"),
+        results.push(match result {
+            Ok((data, omissions)) => {
+                write_owned_component(name, path, data, identity, omissions, cancel, state_dir)
+                    .await
+            }
+            Err(error) => ComponentResult {
+                name,
                 path: None,
-                error: Some(error.clone()),
+                error: Some(error),
                 omissions: 0,
-            });
-        }
-        if let Err(error) = &srt_exists {
-            results.push(ComponentResult {
-                name: format!("subtitle-{id}-srt"),
-                path: None,
-                error: Some(error.clone()),
-                omissions: 0,
-            });
-        }
-        let raw_valid = raw_exists.as_ref().is_ok_and(|exists| *exists);
-        let srt_valid = srt_exists.as_ref().is_ok_and(|exists| *exists);
-        let raw_missing = raw_exists.as_ref().is_ok_and(|exists| !*exists);
-        let srt_missing = srt_exists.as_ref().is_ok_and(|exists| !*exists);
-        if raw_valid && srt_valid {
-            results.push(component(format!("subtitle-{id}-raw"), raw_path, 0));
-            results.push(component(format!("subtitle-{id}-srt"), srt_path, 0));
-            continue;
-        }
-        if raw_exists.is_err() && srt_exists.is_err() {
-            continue;
-        }
-        match bytes(client, jar, url, cancel).await {
-            Ok(data) => match serde_json::from_slice::<SubtitleBody>(&data) {
-                Ok(mut body) => {
-                    let initial = body.body.len();
-                    body.body.retain(|cue| {
-                        cue.from.is_finite()
-                            && cue.to.is_finite()
-                            && cue.from >= 0.0
-                            && cue.to > cue.from
-                            && cue.to <= 86_400.0
-                    });
-                    let omitted = (initial - body.body.len()) as u64;
-                    body.body.sort_by(|a, b| {
-                        a.from
-                            .total_cmp(&b.from)
-                            .then_with(|| a.to.total_cmp(&b.to))
-                    });
-                    let srt = cues_to_srt(&body.body).into_bytes();
-                    if raw_missing {
-                        results.push(
-                            match write_owned_component(
-                                raw_path.clone(),
-                                data,
-                                raw_identity,
-                                cancel,
-                                state_dir,
-                            )
-                            .await
-                            {
-                                Ok(()) => component(format!("subtitle-{id}-raw"), raw_path, 0),
-                                Err(error) => ComponentResult {
-                                    name: format!("subtitle-{id}-raw"),
-                                    path: None,
-                                    error: Some(error),
-                                    omissions: 0,
-                                },
-                            },
-                        );
-                    } else if raw_valid {
-                        results.push(component(format!("subtitle-{id}-raw"), raw_path, 0));
-                    }
-                    if srt_missing {
-                        results.push(
-                            match write_owned_component(
-                                srt_path.clone(),
-                                srt,
-                                srt_identity,
-                                cancel,
-                                state_dir,
-                            )
-                            .await
-                            {
-                                Ok(()) => {
-                                    component(format!("subtitle-{id}-srt"), srt_path, omitted)
-                                }
-                                Err(error) => ComponentResult {
-                                    name: format!("subtitle-{id}-srt"),
-                                    path: None,
-                                    error: Some(error),
-                                    omissions: omitted,
-                                },
-                            },
-                        );
-                    } else if srt_valid {
-                        results.push(component(format!("subtitle-{id}-srt"), srt_path, omitted));
-                    }
-                }
-                Err(_) => {
-                    if raw_missing {
-                        results.push(failed(
-                            format!("subtitle-{id}-raw"),
-                            ErrorCode::Corruption,
-                            "subtitle raw payload",
-                            0,
-                        ));
-                    }
-                    if srt_missing {
-                        results.push(failed(
-                            format!("subtitle-{id}-srt"),
-                            ErrorCode::Corruption,
-                            "subtitle cue payload",
-                            0,
-                        ));
-                    }
-                }
             },
-            Err(error) => {
-                if raw_missing {
-                    results.push(ComponentResult {
-                        name: format!("subtitle-{id}-raw"),
-                        path: None,
-                        error: Some(error.clone()),
-                        omissions: 0,
-                    });
-                }
-                if srt_missing {
-                    results.push(ComponentResult {
-                        name: format!("subtitle-{id}-srt"),
-                        path: None,
-                        error: Some(error),
-                        omissions: 0,
-                    });
-                }
-            }
-        }
+        });
     }
-    match policy {
+    match &policy.subtitles {
         SubtitleSelection::Languages(languages) => {
             for language in languages {
-                if !known.iter().any(|(_, track)| {
+                if !tracks.values().any(|track| {
                     track
                         .lan
                         .as_deref()
@@ -692,7 +541,7 @@ async fn download_subtitles(
         }
         SubtitleSelection::Tracks(ids) => {
             for id in ids {
-                if !known.iter().any(|(known_id, _)| known_id == id) {
+                if !tracks.contains_key(id) {
                     results.push(failed(
                         format!("subtitle-track-{}", safe_label(id)),
                         ErrorCode::Unavailable,
@@ -714,6 +563,105 @@ async fn download_subtitles(
     }
     results
 }
+
+fn convert_subtitle(
+    data: Vec<u8>,
+    is_ass: bool,
+    format: SubtitleFormat,
+) -> Result<(Vec<u8>, u64), CoreError> {
+    if is_ass && format == SubtitleFormat::Ass {
+        return Ok((data, 0));
+    }
+    let corrupt = || CoreError::new(ErrorCode::Corruption, "subtitle cue payload");
+    let (mut cues, malformed) = if is_ass {
+        ass_cues(std::str::from_utf8(&data).map_err(|_| corrupt())?)
+    } else {
+        (
+            serde_json::from_slice::<SubtitleBody>(&data)
+                .map_err(|_| corrupt())?
+                .body,
+            0,
+        )
+    };
+    let initial = cues.len();
+    cues.retain(|cue| cue.from >= 0.0 && cue.to > cue.from && cue.to <= 86_400.0);
+    let omitted = malformed + (initial - cues.len()) as u64;
+    cues.sort_by(|a, b| {
+        a.from
+            .total_cmp(&b.from)
+            .then_with(|| a.to.total_cmp(&b.to))
+    });
+    let text = match format {
+        SubtitleFormat::Srt => cues_to_srt(&cues),
+        SubtitleFormat::Ass => cues_to_ass(&cues),
+    };
+    Ok((text.into_bytes(), omitted))
+}
+
+fn ass_cues(text: &str) -> (Vec<SubtitleCue>, u64) {
+    let mut cues = Vec::new();
+    let mut malformed = 0;
+    for dialogue in text
+        .lines()
+        .filter_map(|line| line.trim_start().strip_prefix("Dialogue:"))
+    {
+        let mut fields = dialogue.splitn(10, ',');
+        let start = fields.nth(1).and_then(parse_ass_time);
+        let end = fields.next().and_then(parse_ass_time);
+        let content = fields.nth(6);
+        if let (Some(from), Some(to), Some(content)) = (start, end, content) {
+            cues.push(SubtitleCue {
+                from,
+                to,
+                content: ass_plain_text(content),
+            });
+        } else {
+            malformed += 1;
+        }
+    }
+    (cues, malformed)
+}
+
+fn parse_ass_time(time: &str) -> Option<f64> {
+    let (hours, rest) = time.trim().split_once(':')?;
+    let (minutes, seconds) = rest.split_once(':')?;
+    let hours = hours.parse::<u32>().ok()?;
+    let minutes = minutes.parse::<u8>().ok()?;
+    let seconds = seconds.parse::<f64>().ok()?;
+    (minutes < 60 && (0.0..60.0).contains(&seconds))
+        .then(|| f64::from(hours) * 3600.0 + f64::from(minutes) * 60.0 + seconds)
+}
+
+fn ass_plain_text(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '{' => {
+                for ch in chars.by_ref() {
+                    if ch == '}' {
+                        break;
+                    }
+                }
+            }
+            '\\' => match chars.peek() {
+                Some('N' | 'n') => {
+                    chars.next();
+                    plain.push('\n');
+                }
+                Some('h') => {
+                    chars.next();
+                    plain.push(' ');
+                }
+                Some('{' | '}') => plain.extend(chars.next()),
+                _ => plain.push(ch),
+            },
+            _ => plain.push(ch),
+        }
+    }
+    plain
+}
+
 fn transformed_subtitle_url(raw: &str) -> Result<Url, CoreError> {
     let original = subtitle_url(raw)?;
     if original.host_str() != Some("subtitle.bilibili.com") {
@@ -797,19 +745,32 @@ async fn existing_component(
     })?
 }
 async fn write_owned_component(
+    name: String,
     path: PathBuf,
     data: Vec<u8>,
     identity: String,
+    omissions: u64,
     cancel: &CancellationToken,
     state_dir: &Path,
-) -> Result<(), CoreError> {
+) -> ComponentResult {
+    let destination = path.clone();
     let cancel = cancel.clone();
     let state_dir = state_dir.to_owned();
-    tokio::task::spawn_blocking(move || {
-        crate::state::write_component(&path, &data, &identity, &cancel, &state_dir)
+    let written = tokio::task::spawn_blocking(move || {
+        crate::state::write_component(&destination, &data, &identity, &cancel, &state_dir)
     })
     .await
-    .map_err(|_| CoreError::new(ErrorCode::Filesystem, "component writer failed"))?
+    .map_err(|_| CoreError::new(ErrorCode::Filesystem, "component writer failed"))
+    .and_then(|result| result);
+    match written {
+        Ok(()) => component(name, path, omissions),
+        Err(error) => ComponentResult {
+            name,
+            path: None,
+            error: Some(error),
+            omissions,
+        },
+    }
 }
 fn subtitle_identity(
     part: &PartRef,
@@ -826,9 +787,6 @@ fn subtitle_identity(
         track_label(track),
         format
     )
-}
-fn danmaku_identity(part: &PartRef, format: &str) -> String {
-    format!("danmaku:{}:{}:{format}", part.aid, part.cid)
 }
 fn time_srt(seconds: f64) -> String {
     let ms = (seconds * 1000.0).round().max(0.0) as u64;
@@ -854,83 +812,106 @@ fn cues_to_srt(cues: &[SubtitleCue]) -> String {
     out
 }
 
+fn cues_to_ass(cues: &[SubtitleCue]) -> String {
+    let mut out = String::from(concat!(
+        "[Script Info]\nScriptType: v4.00+\nPlayResX: 1920\nPlayResY: 1080\n\n",
+        "[V4+ Styles]\n",
+        "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n",
+        "Style: Default,Arial,48,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,36,1\n\n",
+        "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n",
+    ));
+    for cue in cues {
+        let start = ass_time(cue.from);
+        let mut end = ass_time(cue.to);
+        if start == end {
+            end = ass_time(cue.from + 0.01);
+        }
+        let content = ass_escape(&cue.content);
+        let _ = writeln!(out, "Dialogue: 0,{start},{end},Default,,0,0,0,,{content}");
+    }
+    out
+}
+
 const MAX_DANMAKU_SEGMENTS: u64 = 100_000;
 const MAX_DANMAKU_BYTES: usize = 128 * 1024 * 1024;
+type DanmakuLoad = Result<Vec<DanmakuComment>, (CoreError, u64)>;
+
 async fn download_danmaku(
     part: &PartRef,
     basename: &Path,
-    client: &Client,
-    jar: &Arc<RwLock<CredentialJar>>,
+    load: impl Future<Output = DanmakuLoad>,
     cancel: &CancellationToken,
     state_dir: &Path,
-) -> Vec<ComponentResult> {
-    let (Some(raw_path), Some(xml_path), Some(ass_path)) = (
-        sidecar_path(basename, ".danmaku.jsonl"),
-        sidecar_path(basename, ".danmaku.xml"),
-        sidecar_path(basename, ".danmaku.ass"),
-    ) else {
-        return vec![failed(
-            "danmaku",
-            ErrorCode::Filesystem,
-            "sidecar path invalid",
-            0,
-        )];
+) -> ComponentResult {
+    let name = "danmaku-ass".to_owned();
+    let Some(path) = sidecar_path(basename, ".danmaku.ass") else {
+        return failed(name, ErrorCode::Filesystem, "sidecar path invalid", 0);
     };
-    let names = ["danmaku-raw", "danmaku-xml", "danmaku-ass"];
-    let paths = [raw_path, xml_path, ass_path];
-    let identities = [
-        danmaku_identity(part, "jsonl"),
-        danmaku_identity(part, "xml"),
-        danmaku_identity(part, "ass"),
-    ];
-    let mut already_owned = [false; 3];
-    for index in 0..3 {
-        match existing_component(&paths[index], &identities[index], cancel, state_dir).await {
-            Ok(exists) => already_owned[index] = exists,
-            Err(error) => {
-                return vec![ComponentResult {
-                    name: names[index].into(),
-                    path: None,
-                    error: Some(error),
-                    omissions: 0,
-                }]
-            }
-        }
-    }
-    if already_owned.iter().all(|exists| *exists) {
-        return (0..3)
-            .map(|index| component(names[index], paths[index].clone(), 0))
-            .collect();
-    }
-    let data = match binary(client, jar, dm_url("/x/v2/dm/web/view", part), cancel).await {
-        Ok(data) => data,
+    let identity = format!("danmaku:{}:{}:ass", part.aid, part.cid);
+    match existing_component(&path, &identity, cancel, state_dir).await {
+        Ok(true) => return component(name, path, 0),
         Err(error) => {
-            return vec![ComponentResult {
-                name: "danmaku".into(),
+            return ComponentResult {
+                name,
                 path: None,
                 error: Some(error),
                 omissions: 0,
-            }]
+            };
+        }
+        Ok(false) => {}
+    }
+    let comments = match load.await {
+        Ok(comments) => comments,
+        Err((error, omissions)) => {
+            return ComponentResult {
+                name: "danmaku".into(),
+                path: None,
+                error: Some(error),
+                omissions,
+            };
         }
     };
-    let (segment_duration_ms, segment_count) = match decode_view(&data) {
-        Ok(value) => value,
-        Err(()) => {
-            return vec![failed(
-                "danmaku",
-                ErrorCode::Corruption,
-                "danmaku view payload",
-                0,
-            )]
-        }
-    };
-    if segment_duration_ms == 0 || segment_count > MAX_DANMAKU_SEGMENTS {
-        return vec![failed(
-            "danmaku",
-            ErrorCode::Corruption,
-            "danmaku segment limit",
+    let estimate = comments.iter().fold(0usize, |total, comment| {
+        total
+            .saturating_add(comment.text.len().saturating_mul(20))
+            .saturating_add(512)
+    });
+    if estimate > MAX_DANMAKU_BYTES {
+        return failed(name, ErrorCode::Corruption, "danmaku export size limit", 0);
+    }
+    let (ass, omissions) = danmaku_ass_with_omissions(&comments);
+    write_owned_component(
+        name,
+        path,
+        ass.into_bytes(),
+        identity,
+        omissions,
+        cancel,
+        state_dir,
+    )
+    .await
+}
+
+async fn collect_danmaku(
+    part: &PartRef,
+    client: &Client,
+    jar: &Arc<RwLock<CredentialJar>>,
+    cancel: &CancellationToken,
+) -> DanmakuLoad {
+    let data = binary(client, jar, dm_url("/x/v2/dm/web/view", part), cancel)
+        .await
+        .map_err(|error| (error, 0))?;
+    let (segment_duration_ms, segment_count) = decode_view(&data).map_err(|()| {
+        (
+            CoreError::new(ErrorCode::Corruption, "danmaku view payload"),
             0,
-        )];
+        )
+    })?;
+    if segment_duration_ms == 0 || segment_count > MAX_DANMAKU_SEGMENTS {
+        return Err((
+            CoreError::new(ErrorCode::Corruption, "danmaku segment limit"),
+            0,
+        ));
     }
     let mut comments: Vec<DanmakuComment> = Vec::new();
     let mut missing = 0u64;
@@ -938,12 +919,7 @@ async fn download_danmaku(
     let mut total_bytes = 0usize;
     for segment in 1..=segment_count {
         if cancel.is_cancelled() {
-            return vec![failed(
-                "danmaku",
-                ErrorCode::Cancelled,
-                "sidecar cancelled",
-                0,
-            )];
+            return Err((CoreError::new(ErrorCode::Cancelled, "sidecar cancelled"), 0));
         }
         let mut url = dm_url("/x/v2/dm/web/seg.so", part);
         url.query_pairs_mut()
@@ -952,26 +928,17 @@ async fn download_danmaku(
             Ok(bytes) => {
                 total_bytes = total_bytes.saturating_add(bytes.len());
                 if total_bytes > MAX_DANMAKU_BYTES {
-                    return vec![failed(
-                        "danmaku",
-                        ErrorCode::Corruption,
-                        "danmaku aggregate size limit",
+                    return Err((
+                        CoreError::new(ErrorCode::Corruption, "danmaku aggregate size limit"),
                         0,
-                    )];
+                    ));
                 }
                 match decode_segment_details(&bytes, segment) {
                     Ok(mut batch) => comments.append(&mut batch),
                     Err(_) => malformed += 1,
                 }
             }
-            Err(error) if error.code == ErrorCode::Cancelled => {
-                return vec![failed(
-                    "danmaku",
-                    ErrorCode::Cancelled,
-                    "sidecar cancelled",
-                    0,
-                )]
-            }
+            Err(error) if error.code == ErrorCode::Cancelled => return Err((error, 0)),
             Err(_) => missing += 1,
         }
     }
@@ -981,56 +948,9 @@ async fn download_danmaku(
         } else {
             (ErrorCode::Transport, "danmaku segments missing")
         };
-        return vec![failed("danmaku", code, label, missing + malformed)];
+        return Err((CoreError::new(code, label), missing + malformed));
     }
-    comments.sort_by(|a, b| a.time_ms.cmp(&b.time_ms).then_with(|| a.id.cmp(&b.id)));
-    let omissions = 0;
-    let estimate = comments.iter().fold(0usize, |total, comment| {
-        total
-            .saturating_add(comment.text.len().saturating_mul(20))
-            .saturating_add(comment.id.len().saturating_mul(12))
-            .saturating_add(comment.user_hash.len().saturating_mul(6))
-            .saturating_add(comment.action.len().saturating_mul(6))
-            .saturating_add(comment.animation.len().saturating_mul(6))
-            .saturating_add(512)
-    });
-    if estimate > MAX_DANMAKU_BYTES {
-        return vec![failed(
-            "danmaku",
-            ErrorCode::Corruption,
-            "danmaku export size limit",
-            omissions,
-        )];
-    }
-    let raw = danmaku_jsonl(&comments).into_bytes();
-    let xml = danmaku_xml(&comments).into_bytes();
-    let (ass, ass_omitted) = danmaku_ass_with_omissions(&comments);
-    let outputs = [
-        (raw, omissions),
-        (xml, omissions),
-        (ass.into_bytes(), omissions + ass_omitted),
-    ];
-    let mut results = Vec::new();
-    for (index, (bytes, omissions)) in outputs.into_iter().enumerate() {
-        match write_owned_component(
-            paths[index].clone(),
-            bytes,
-            identities[index].clone(),
-            cancel,
-            state_dir,
-        )
-        .await
-        {
-            Ok(()) => results.push(component(names[index], paths[index].clone(), omissions)),
-            Err(error) => results.push(ComponentResult {
-                name: names[index].into(),
-                path: None,
-                error: Some(error),
-                omissions,
-            }),
-        }
-    }
-    results
+    Ok(comments)
 }
 async fn binary(
     client: &Client,
@@ -1328,16 +1248,103 @@ mod wire_contract_tests {
         assert_eq!(percent_decode("a+b").as_deref(), Some("a+b"));
     }
 
-    #[test]
-    fn subtitle_srt_preserves_cue_timing_and_text() {
-        let input = br#"{"body":[{"from":0.0,"to":4.0,"content":"CORE_DIALOGUE_PRIMARY"},{"from":4.0,"to":8.0,"content":"CORE_DIALOGUE_SECOND_CUE"}]}"#;
-        let body: SubtitleBody = serde_json::from_slice(input).unwrap();
-        let srt = cues_to_srt(&body.body);
-        assert_eq!(srt, "1\n00:00:00,000 --> 00:00:04,000\nCORE_DIALOGUE_PRIMARY\n\n2\n00:00:04,000 --> 00:00:08,000\nCORE_DIALOGUE_SECOND_CUE\n\n");
+    fn part() -> PartRef {
+        let aid = crate::Aid::new(1).unwrap();
+        PartRef {
+            content: crate::ContentRef::Video(aid),
+            aid,
+            cid: crate::Cid::new(2).unwrap(),
+            episode: None,
+        }
     }
 
     #[test]
-    fn danmaku_ass_preserves_movement_and_jsonl_metadata() {
+    fn older_sidecar_policy_defaults_to_srt_without_changing_opt_in() {
+        let policy: SidecarPolicy =
+            serde_json::from_str(r#"{"subtitles":"All","danmaku":true}"#).unwrap();
+        assert_eq!(policy.subtitles, SubtitleSelection::All);
+        assert!(policy.danmaku);
+        assert_eq!(policy.subtitle_format, SubtitleFormat::Srt);
+    }
+
+    #[tokio::test]
+    async fn each_subtitle_track_publishes_only_the_chosen_format() {
+        const JSON: &[u8] = br#"{"body":[{"from":4.0,"to":8.0,"content":"second"},{"from":0.0,"to":4.0,"content":"first"}]}"#;
+        const ASS: &[u8] =
+            b"[Events]\nDialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,{\\i1}first\\Nline, with comma\n";
+        for (source_format, output_format, input, ext, expected) in [
+            (
+                0,
+                SubtitleFormat::Srt,
+                JSON,
+                "srt",
+                "1\n00:00:00,000 --> 00:00:04,000\nfirst\n\n2\n00:00:04,000 --> 00:00:08,000\nsecond\n\n",
+            ),
+            (
+                0,
+                SubtitleFormat::Ass,
+                JSON,
+                "ass",
+                "Dialogue: 0,0:00:00.00,0:00:04.00,Default,,0,0,0,,first\nDialogue: 0,0:00:04.00,0:00:08.00,Default,,0,0,0,,second\n",
+            ),
+            (
+                1,
+                SubtitleFormat::Srt,
+                ASS,
+                "srt",
+                "1\n00:00:00,000 --> 00:00:04,000\nfirst\nline, with comma\n\n",
+            ),
+        ] {
+            let output = tempfile::tempdir().unwrap();
+            let state = tempfile::tempdir().unwrap();
+            let policy = SidecarPolicy {
+                subtitles: SubtitleSelection::All,
+                subtitle_format: output_format,
+                ..SidecarPolicy::default()
+            };
+            let track = SubtitleTrack {
+                id: Some(7),
+                id_str: None,
+                lan: Some("en".into()),
+                track_type: Some(0),
+                ai_type: None,
+                subtitle_url: Some("https://subtitle.bilibili.com/bfs/subtitle/test".into()),
+                format: Some(source_format),
+            };
+            let components = publish_subtitles(
+                &part(),
+                &policy,
+                &output.path().join("episode.mp4"),
+                vec![track],
+                |_| std::future::ready(Ok(input.to_vec())),
+                &CancellationToken::new(),
+                state.path(),
+            )
+            .await;
+            let expected_path = output.path().join(format!("episode.en.human.7.{ext}"));
+            assert_eq!(components[0].path.as_ref(), Some(&expected_path));
+            assert_eq!(
+                output
+                    .path()
+                    .read_dir()
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path())
+                    .collect::<Vec<_>>(),
+                std::slice::from_ref(&expected_path)
+            );
+            let written = std::fs::read_to_string(expected_path).unwrap();
+            if output_format == SubtitleFormat::Ass {
+                assert!(written.starts_with("[Script Info]"));
+                assert!(written.contains("[V4+ Styles]"));
+                assert!(written.ends_with(expected));
+            } else {
+                assert_eq!(written, expected);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn danmaku_download_publishes_only_moving_ass() {
         let comments = [DanmakuComment {
             id: "synthetic-moving-1".into(),
             time_ms: 250,
@@ -1356,15 +1363,30 @@ mod wire_contract_tests {
             oid: 0,
             dm_from: 0,
         }];
-        let (ass, omissions) = danmaku_ass_with_omissions(&comments);
-        assert_eq!(omissions, 0);
+        let output = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let result = download_danmaku(
+            &part(),
+            &output.path().join("episode.mp4"),
+            std::future::ready(Ok(Vec::from(comments))),
+            &CancellationToken::new(),
+            state.path(),
+        )
+        .await;
+        let expected_path = output.path().join("episode.danmaku.ass");
+        assert_eq!(result.path.as_ref(), Some(&expected_path));
+        assert_eq!(result.omissions, 0);
+        assert_eq!(
+            output
+                .path()
+                .read_dir()
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect::<Vec<_>>(),
+            std::slice::from_ref(&expected_path)
+        );
+        let ass = std::fs::read_to_string(expected_path).unwrap();
         assert!(ass.contains("\\move("));
         assert!(ass.contains("CORE_DANMAKU_MOVING"));
-        let jsonl = danmaku_jsonl(&comments);
-        let recovered: Vec<DanmakuComment> = jsonl
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(recovered, comments);
     }
 }

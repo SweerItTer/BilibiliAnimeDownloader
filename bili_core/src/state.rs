@@ -115,16 +115,8 @@ impl Journal {
                 .truncate(false)
                 .open(path)
                 .map_err(CoreError::io)?;
-            match file.try_lock_exclusive() {
-                Ok(()) => Some(file),
-                Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-                    return Err(CoreError::new(
-                        ErrorCode::Busy,
-                        "state directory already has a writer",
-                    ))
-                }
-                Err(e) => return Err(CoreError::io(e)),
-            }
+            lock_writer(&file)?;
+            Some(file)
         };
         let journal = Self {
             root: root.to_owned(),
@@ -175,11 +167,10 @@ impl Journal {
             }
             let mut jobs = Vec::with_capacity(index.jobs.len());
             for entry in &index.jobs {
-                let path = self
-                    .root
-                    .join("jobs")
-                    .join(entry.id.to_string())
-                    .join(format!("job-{}.json", entry.revision));
+                let directory = self.root.join("jobs").join(entry.id.to_string());
+                reject_symlink(&self.root.join("jobs"))?;
+                reject_symlink(&directory)?;
+                let path = directory.join(format!("job-{}.json", entry.revision));
                 let record: JobRecord = match read_json(&path) {
                     Ok(value) => value,
                     Err(error) => {
@@ -200,9 +191,9 @@ impl Journal {
                 }
                 jobs.push(record);
             }
-            let after: Index = read_json(&index_path)?;
-            if after.revision == index.revision
-                && jobs.iter().all(|j| j.snapshot.revision <= index.revision)
+            if jobs.iter().all(|j| j.snapshot.revision <= index.revision)
+                && (self.lock.is_some()
+                    || read_json::<Index>(&index_path)?.revision == index.revision)
             {
                 return Ok((index.revision, jobs));
             }
@@ -333,6 +324,244 @@ impl Journal {
         }
         report
     }
+}
+
+fn lock_writer(file: &File) -> Result<()> {
+    FileExt::try_lock_exclusive(file).map_err(|error| {
+        if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() {
+            CoreError::new(ErrorCode::Busy, "state directory already has a writer")
+        } else {
+            CoreError::io(error)
+        }
+    })
+}
+
+/// Cold-copy the committed queue and its recovery artifacts to a missing state
+/// directory. The legacy writer lock must already exist; this never creates
+/// anything in the legacy directory or rewrites recorded output paths.
+pub fn import_legacy_state(source: &Path, target: &Path) -> Result<()> {
+    if !source.is_absolute() || !target.is_absolute() {
+        return Err(CoreError::new(
+            ErrorCode::InvalidInput,
+            "state directories must be absolute",
+        ));
+    }
+    reject_symlink(target)?;
+    if target.try_exists().map_err(CoreError::io)? {
+        return Ok(());
+    }
+    reject_symlink(source)?;
+    if !source.try_exists().map_err(CoreError::io)? {
+        return Ok(());
+    }
+    ensure_real_dir(source)?;
+    let index = source.join("queue.json");
+    if !migration_file_exists(&index)? {
+        return Ok(());
+    }
+    let lock_path = source.join("writer.lock");
+    if !migration_file_exists(&lock_path)? {
+        return Err(CoreError::new(
+            ErrorCode::Busy,
+            "cannot safely import a committed queue without its writer lock",
+        ));
+    }
+    let lock = private_options()
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(CoreError::io)?;
+    lock_writer(&lock)?;
+    let journal = Journal {
+        root: source.to_owned(),
+        lock: Some(lock),
+        readonly: true,
+    };
+    let (_, records) = journal.load()?;
+
+    let parent = target
+        .parent()
+        .ok_or_else(|| CoreError::new(ErrorCode::InvalidInput, "state directory needs a parent"))?;
+    ensure_real_dir(parent)?;
+    if fs::canonicalize(parent)
+        .map_err(CoreError::io)?
+        .starts_with(fs::canonicalize(source).map_err(CoreError::io)?)
+    {
+        return Err(CoreError::new(
+            ErrorCode::InvalidInput,
+            "target must be outside the legacy state directory",
+        ));
+    }
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".state-import-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let staging = builder.tempdir_in(parent).map_err(CoreError::io)?;
+    crate::cookie::restrict_private(staging.path(), true)?;
+    let staged_jobs = staging.path().join("jobs");
+    private_dir(&staged_jobs)?;
+    for record in records {
+        let original = journal.job_dir(record.snapshot.id)?;
+        let staged = staged_jobs.join(record.snapshot.id.to_string());
+        private_dir(&staged)?;
+        let checkpoint = format!("job-{}.json", record.checkpoint_revision);
+        copy_migration_file(&original.join(&checkpoint), &staged.join(&checkpoint))?;
+        for resource in record.resources {
+            let valid_name = resource
+                .name
+                .strip_prefix("resource-")
+                .and_then(|name| name.strip_suffix(".media"))
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if !valid_name {
+                return Err(CoreError::new(
+                    ErrorCode::Corruption,
+                    "invalid managed resource name",
+                ));
+            }
+            for name in [format!("{}.checkpoint.json", resource.name), resource.name] {
+                let path = original.join(&name);
+                if migration_file_exists(&path)? {
+                    copy_migration_file(&path, &staged.join(name))?;
+                }
+            }
+        }
+        sync_directory(&staged)?;
+    }
+    sync_directory(&staged_jobs)?;
+
+    // A component can be durably promoted before its result reaches queue.json.
+    // Preserve these private proofs, not lock files or output-side staging.
+    let components = source.join("components");
+    reject_symlink(&components)?;
+    if components.try_exists().map_err(CoreError::io)? {
+        ensure_real_dir(&components)?;
+        let staged = staging.path().join("components");
+        private_dir(&staged)?;
+        for entry in fs::read_dir(components).map_err(CoreError::io)? {
+            let entry = entry.map_err(CoreError::io)?;
+            let name = entry.file_name();
+            if name
+                .to_str()
+                .and_then(|name| name.strip_suffix(".json"))
+                .is_some_and(|digest| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                })
+            {
+                copy_migration_file(&entry.path(), &staged.join(name))?;
+            }
+        }
+        sync_directory(&staged)?;
+    }
+    copy_migration_file(&index, &staging.path().join("queue.json"))?;
+    // A migrated state can itself be a future legacy source, even before Core opens it.
+    create_migration_file(&staging.path().join("writer.lock"))?
+        .sync_all()
+        .map_err(CoreError::io)?;
+    sync_directory(staging.path())?;
+    match publish_migrated_state(staging.path(), target) {
+        Ok(()) => {
+            let _ = staging.keep();
+            sync_directory(parent)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => reject_symlink(target),
+        Err(error) => Err(CoreError::io(error)),
+    }
+}
+
+fn migration_file_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !is_link(&meta) => Ok(true),
+        Ok(_) => Err(CoreError::new(
+            ErrorCode::Conflict,
+            "non-file state artifact rejected",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(CoreError::io(error)),
+    }
+}
+
+fn create_migration_file(path: &Path) -> Result<File> {
+    let file = private_options()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(CoreError::io)?;
+    crate::cookie::restrict_private(path, false)?;
+    Ok(file)
+}
+
+fn copy_migration_file(source: &Path, target: &Path) -> Result<()> {
+    if !migration_file_exists(source)? {
+        return Err(CoreError::new(
+            ErrorCode::Corruption,
+            "state artifact disappeared",
+        ));
+    }
+    let mut input = private_options()
+        .read(true)
+        .open(source)
+        .map_err(CoreError::io)?;
+    let mut output = create_migration_file(target)?;
+    std::io::copy(&mut input, &mut output).map_err(CoreError::io)?;
+    output.sync_all().map_err(CoreError::io)
+}
+
+// Plain rename may replace an empty directory on Unix. Publish without clobbering
+// even when the new application creates its own state during the copy.
+#[cfg(target_os = "linux")]
+fn publish_migrated_state(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let target = CString::new(target.as_os_str().as_bytes())?;
+    // SAFETY: the paths are live NUL-terminated C strings for the duration of the call.
+    let status = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            source.as_ptr(),
+            libc::AT_FDCWD,
+            target.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(windows)]
+fn publish_migrated_state(source: &Path, target: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+    let wide = |path: &Path| {
+        path.as_os_str()
+            .encode_wide()
+            .chain(Some(0))
+            .collect::<Vec<_>>()
+    };
+    // Use extended-length paths even when the launcher was invoked with ordinary paths.
+    let parent = fs::canonicalize(target.parent().ok_or(std::io::ErrorKind::InvalidInput)?)?;
+    let target = wide(&parent.join(target.file_name().ok_or(std::io::ErrorKind::InvalidInput)?));
+    let source = wide(&fs::canonicalize(source)?);
+    // SAFETY: the paths are live NUL-terminated UTF-16 strings; replacement is not enabled.
+    if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), MOVEFILE_WRITE_THROUGH) } != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn publish_migrated_state(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }
 impl Drop for Journal {
     fn drop(&mut self) {
@@ -623,8 +852,13 @@ pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
     sync_directory(parent)
 }
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    reject_symlink(path)?;
-    let file = File::open(path).map_err(CoreError::io)?;
+    if !migration_file_exists(path)? {
+        return Err(CoreError::io(std::io::ErrorKind::NotFound.into()));
+    }
+    let file = private_options()
+        .read(true)
+        .open(path)
+        .map_err(CoreError::io)?;
     if file.metadata().map_err(CoreError::io)?.len() > 16 * 1024 * 1024 {
         return Err(CoreError::new(
             ErrorCode::Corruption,
@@ -1213,6 +1447,154 @@ mod tests {
         record.snapshot.output = Some(output);
         record
     }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[test]
+    fn legacy_import_preserves_committed_history_resources_and_component_proofs() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("legacy");
+        let target = root.path().join("state");
+        let journal = Journal::open(&source, StateMode::ReadWrite).unwrap();
+        let mut job = completed_record(root.path());
+        let output = job.snapshot.output.clone().unwrap();
+        job.snapshot.phase = JobPhase::Paused;
+        job.resources.push(ResourceRecord {
+            name: "resource-0.media".into(),
+            identity: "selected-stream".into(),
+        });
+        let component = root.path().join("final.en.srt");
+        let cancel = tokio_util::sync::CancellationToken::new();
+        write_component(
+            &component,
+            b"subtitle",
+            "component-identity",
+            &cancel,
+            &source,
+        )
+        .unwrap();
+        job.snapshot.components.push(ComponentResult {
+            name: "Subtitle".into(),
+            path: Some(component.clone()),
+            error: None,
+            omissions: 0,
+        });
+        let id = job.snapshot.id;
+        let resource = journal.owned_file(id, "resource-0.media").unwrap();
+        fs::write(&resource, b"partial").unwrap();
+        atomic_json(
+            &resource.with_file_name("resource-0.media.checkpoint.json"),
+            &ResourceCheckpoint {
+                durable_bytes: 7,
+                expected_total: Some(15),
+                strong_etag: Some("\"fixture\"".into()),
+                sha256: None,
+                complete: false,
+            },
+        )
+        .unwrap();
+        journal
+            .save(1, std::slice::from_mut(&mut job), None)
+            .unwrap();
+        let orphan = journal.job_dir(JobId::new()).unwrap();
+        atomic_json(&orphan.join("job-1.json"), &job).unwrap();
+        atomic_json(&resource.with_file_name("job-2.json"), &job).unwrap();
+        fs::write(source.join("unmanaged"), b"do not import").unwrap();
+        drop(journal);
+
+        import_legacy_state(&source, &target).unwrap();
+        let imported = Journal::open(&target, StateMode::ReadOnly).unwrap();
+        let (revision, jobs) = imported.load().unwrap();
+        assert_eq!((revision, jobs.len()), (1, 1));
+        assert_eq!(jobs[0].snapshot.id, id);
+        assert_eq!(jobs[0].snapshot.phase, JobPhase::Paused);
+        assert_eq!(jobs[0].snapshot.output.as_deref(), Some(output.as_path()));
+        assert_eq!(jobs[0].local.as_ref().unwrap().output, output);
+        assert_eq!(
+            jobs[0].snapshot.components[0].path.as_deref(),
+            Some(component.as_path())
+        );
+        assert!(verify_component(&component, &cancel, &target).unwrap());
+        let copied = imported.owned_file(id, "resource-0.media").unwrap();
+        assert_eq!(fs::read(&copied).unwrap(), b"partial");
+        assert_eq!(
+            crate::download::load_checkpoint(&copied)
+                .unwrap()
+                .durable_bytes,
+            7
+        );
+        assert!(!target
+            .join("jobs")
+            .join(orphan.file_name().unwrap())
+            .exists());
+        assert!(!copied.with_file_name("job-2.json").exists());
+        assert!(!target.join("unmanaged").exists());
+        assert!(source.join("queue.json").exists());
+        assert!(orphan.join("job-1.json").exists());
+        assert_eq!(fs::read(resource).unwrap(), b"partial");
+    }
+
+    #[test]
+    fn legacy_import_does_not_create_source_locks_or_replace_existing_target() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("legacy");
+        let target = root.path().join("state");
+        let journal = Journal::open(&source, StateMode::ReadWrite).unwrap();
+        import_legacy_state(&source, &target).unwrap();
+        assert!(!target.exists());
+        journal.save(1, &mut [], None).unwrap();
+        assert_eq!(
+            import_legacy_state(&source, &target).unwrap_err().code,
+            ErrorCode::Busy
+        );
+        assert!(!target.exists());
+        drop(journal);
+        fs::create_dir(&target).unwrap();
+        import_legacy_state(&source, &target).unwrap();
+        assert!(target.read_dir().unwrap().next().is_none());
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            let stage = root.path().join("staging");
+            fs::create_dir(&stage).unwrap();
+            fs::write(stage.join("queue.json"), b"staged index").unwrap();
+            assert!(publish_migrated_state(&stage, &target).is_err());
+            assert!(target.read_dir().unwrap().next().is_none());
+        }
+        fs::remove_dir(&target).unwrap();
+        let lock = source.join("writer.lock");
+        fs::remove_file(&lock).unwrap();
+        assert_eq!(
+            import_legacy_state(&source, &target).unwrap_err().code,
+            ErrorCode::Busy
+        );
+        assert!(!target.exists());
+        assert!(!lock.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_import_rejects_linked_job_directories_without_publishing_state() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("legacy");
+        let target = root.path().join("state");
+        let journal = Journal::open(&source, StateMode::ReadWrite).unwrap();
+        let mut job = local_record(root.path());
+        let job_dir = journal.job_dir(job.snapshot.id).unwrap();
+        journal
+            .save(1, std::slice::from_mut(&mut job), None)
+            .unwrap();
+        drop(journal);
+        let moved = root.path().join("linked-job");
+        fs::rename(&job_dir, &moved).unwrap();
+        symlink(&moved, &job_dir).unwrap();
+        assert_eq!(
+            import_legacy_state(&source, &target).unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        assert!(!target.exists());
+        assert!(moved.join("job-1.json").exists());
+    }
+
     #[test]
     fn completed_file_removal_checks_ownership_and_keeps_unrelated_files() {
         let root = tempfile::tempdir().unwrap();

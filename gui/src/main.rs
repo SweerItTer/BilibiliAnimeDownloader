@@ -1,11 +1,13 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod backend;
+mod icons;
 mod isolation;
 mod native;
 mod prefs;
 mod update;
 
+use bili_core::install::{InstallError, InstallRoot};
 use bili_core::{CoreConfig, CoreError, ErrorCode, MAX_DOWNLOAD_THREADS};
 use gpui::{
     px, size, AppContext, Application, TitlebarOptions, WindowBounds, WindowDecorations,
@@ -14,7 +16,7 @@ use gpui::{
 use gpui_component::Root;
 use prefs::GuiPrefs;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Launch {
@@ -80,26 +82,92 @@ fn launch_request(arguments: &[OsString]) -> bili_core::Result<Launch> {
     })
 }
 
+pub(crate) fn portable_root(current_exe: &Path) -> bili_core::Result<PathBuf> {
+    match InstallRoot::discover(current_exe) {
+        Ok(install) => Ok(install.root().join("data")),
+        Err(InstallError::NotPackaged) => current_exe
+            .parent()
+            .filter(|parent| parent.is_absolute())
+            .map(|parent| parent.join("data"))
+            .ok_or_else(|| CoreError::new(ErrorCode::Filesystem, "locate running executable")),
+        Err(error) => {
+            let mut failure = CoreError::new(ErrorCode::Filesystem, "discover GUI installation");
+            failure.operation = format!("{}: {error}", failure.operation);
+            Err(failure)
+        }
+    }
+}
+
+fn import_default_state(target: &Path, legacy: Option<&Path>) -> bili_core::Result<()> {
+    let Some(legacy) = legacy else {
+        return Ok(());
+    };
+    let inspect_error = || CoreError::new(ErrorCode::Filesystem, "inspect GUI queue for migration");
+    match std::fs::symlink_metadata(target) {
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return Err(inspect_error()),
+    }
+    match std::fs::symlink_metadata(legacy.join("queue.json")) {
+        Ok(_) => bili_core::import_legacy_state(legacy, target),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(inspect_error()),
+    }
+}
+
+fn launch_configuration(
+    isolation: Option<&isolation::DebugIsolation>,
+    profile_dir: Option<&Path>,
+    state_dir: Option<PathBuf>,
+) -> bili_core::Result<(GuiPrefs, CoreConfig, Option<PathBuf>)> {
+    let prefs_file = "preferences/gui-preferences.json";
+    if let Some(isolation) = isolation {
+        return Ok((isolation.preferences(), isolation.configuration(), None));
+    }
+    if let Some(root) = profile_dir {
+        let prefs = GuiPrefs::load_profile(root.join(prefs_file))?;
+        let config = configuration(&prefs, None, root, "output")?;
+        return Ok((prefs, config, None));
+    }
+
+    let root = portable_root(&std::env::current_exe().map_err(CoreError::io)?)?;
+    let legacy = directories::ProjectDirs::from("", "", "bili");
+    let legacy_prefs = legacy.as_ref().map(|dirs| {
+        (
+            dirs.config_dir().join("gui-preferences.json"),
+            dirs.data_local_dir().join("downloads"),
+        )
+    });
+    let prefs = GuiPrefs::load_portable(
+        root.join(prefs_file),
+        legacy_prefs
+            .as_ref()
+            .map(|(path, fallback)| (path.as_path(), fallback.as_path())),
+    )?;
+    if state_dir.is_none() {
+        let legacy_state = legacy
+            .as_ref()
+            .map(|dirs| dirs.data_local_dir().join("state"));
+        import_default_state(&root.join("state"), legacy_state.as_deref())?;
+    }
+    let config = configuration(&prefs, state_dir, &root, "downloads")?;
+    Ok((prefs, config, Some(root.join("update"))))
+}
+
 fn configuration(
     prefs: &GuiPrefs,
     state_dir: Option<PathBuf>,
-    profile_dir: Option<&std::path::Path>,
+    root: &Path,
+    output_directory: &str,
 ) -> bili_core::Result<CoreConfig> {
-    let (state, output, auth) = if let Some(root) = profile_dir {
-        (root.join("state"), root.join("output"), root.join("auth"))
-    } else {
-        let project = directories::ProjectDirs::from("", "", "bili").ok_or_else(|| {
-            CoreError::new(ErrorCode::Filesystem, "locate private platform directories")
-        })?;
-        (
-            project.data_local_dir().join("state"),
-            project.data_local_dir().join("downloads"),
-            project.config_dir().join("auth-gui"),
-        )
+    let state = match state_dir {
+        Some(state) => std::path::absolute(state).map_err(CoreError::io)?,
+        None => root.join("state"),
     };
-    let state = std::path::absolute(state_dir.unwrap_or(state)).map_err(CoreError::io)?;
-    let output =
-        std::path::absolute(prefs.output.clone().unwrap_or(output)).map_err(CoreError::io)?;
+    let output = match prefs.output.as_deref() {
+        Some(output) => std::path::absolute(output).map_err(CoreError::io)?,
+        None => root.join(output_directory),
+    };
     let mut config = CoreConfig::new(state, output);
     #[cfg(windows)]
     {
@@ -112,7 +180,7 @@ fn configuration(
     // LoadStored on startup (only when the preference is enabled).
     config.credential_store = bili_core::cookie::StorePolicy::Remember {
         // A GUI-specific store keeps "keep login" independent of the CLI account.
-        directory: auth,
+        directory: root.join("auth"),
         allow_plaintext_fallback: false,
     };
     Ok(config)
@@ -143,7 +211,7 @@ fn main() {
             return;
         }
         Ok(Launch::Help) => {
-            println!("Bili native desktop\nUsage: bili [--state-dir PATH | --profile-dir PATH] [--version] [--json doctor]\nThe state directory defaults to the platform bili data directory. Login is session-only unless you choose to keep it in the OS credential store.");
+            println!("Bili native desktop\nUsage: bili [--state-dir PATH | --profile-dir PATH] [--version] [--json doctor]\nBy default, data/state is next to the installation launcher. Login is session-only unless you choose to keep it in the OS credential store.");
             return;
         }
         Err(error) => {
@@ -177,20 +245,20 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let (prefs, mut config) = match &isolation {
-        Some(isolation) => (isolation.preferences(), Ok(isolation.configuration())),
-        None => {
-            let prefs = profile_dir.as_ref().map_or_else(GuiPrefs::load, |root| {
-                GuiPrefs::load_profile(
-                    root.join("preferences/gui-preferences.json"),
-                    root.join("output"),
+    let (prefs, mut config, update_dir, startup_error) =
+        match launch_configuration(isolation.as_ref(), profile_dir.as_deref(), state_dir) {
+            Ok((prefs, config, update_dir)) => (prefs, Some(config), update_dir, None),
+            Err(error) => {
+                eprintln!("{error}");
+                (
+                    GuiPrefs::default(),
+                    None,
+                    None,
+                    Some(format!("无法初始化应用数据：{error}")),
                 )
-            });
-            let config = configuration(&prefs, state_dir, profile_dir.as_deref());
-            (prefs, config)
-        }
-    };
-    if let Ok(config) = &mut config {
+            }
+        };
+    if let Some(config) = &mut config {
         // The shared ceiling must allow an explicit job to override its default.
         config.max_connections = usize::from(MAX_DOWNLOAD_THREADS);
     }
@@ -206,16 +274,16 @@ fn main() {
         .enable_all()
         .build();
     let (runtime, startup_error) = match runtime {
-        Ok(runtime) => (Some(runtime), None),
+        Ok(runtime) => (Some(runtime), startup_error),
         Err(_) => (
             None,
-            Some("无法创建异步运行环境，请关闭应用后重试。".to_owned()),
+            startup_error.or_else(|| Some("无法创建异步运行环境，请关闭应用后重试。".to_owned())),
         ),
     };
     let handle = runtime.as_ref().map(|r| r.handle().clone());
-    let (updates, update_owner) = match (&handle, isolation.is_none() && profile_dir.is_none()) {
-        (Some(handle), true) => {
-            let (updates, owner) = update::UpdateState::connected(handle);
+    let (updates, update_owner) = match (&handle, update_dir) {
+        (Some(handle), Some(update_dir)) => {
+            let (updates, owner) = update::UpdateState::connected(handle, update_dir);
             (updates, Some(owner))
         }
         _ => (update::UpdateState::default(), None),
@@ -223,7 +291,7 @@ fn main() {
     let (restart_tx, restart_rx) = std::sync::mpsc::channel();
     // The window owns the bridge, while main keeps the worker join handle.
     let (owner_tx, owner_rx) = std::sync::mpsc::sync_channel(1);
-    Application::new().run(move |cx| {
+    Application::new().with_assets(icons::Icons).run(move |cx| {
         gpui_component::set_locale("zh-CN");
         gpui_component::init(cx);
         let options = WindowOptions {
@@ -238,8 +306,8 @@ fn main() {
             ..Default::default()
         };
         if let Err(error) = cx.open_window(options, move |window, cx| {
-            let bridge = handle.map(|handle| {
-                let (bridge, owner) = backend::Bridge::start(config, &handle);
+            let bridge = handle.zip(config).map(|(handle, config)| {
+                let (bridge, owner) = backend::Bridge::start(Ok(config), &handle);
                 let _ = owner_tx.send(owner);
                 bridge
             });
@@ -351,11 +419,8 @@ mod tests {
     fn explicit_profile_has_real_network_and_a_distinct_secure_store() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path();
-        let prefs = GuiPrefs::load_profile(
-            root.join("preferences/gui-preferences.json"),
-            root.join("output"),
-        );
-        let config = configuration(&prefs, None, Some(root)).unwrap();
+        let prefs = GuiPrefs::load_profile(root.join("preferences/gui-preferences.json")).unwrap();
+        let config = configuration(&prefs, None, root, "output").unwrap();
         assert!(config.api_replay.is_none());
         assert_eq!(config.state_dir, root.join("state"));
         assert_eq!(config.output_dir, root.join("output"));
@@ -375,6 +440,82 @@ mod tests {
         );
         assert!(parse(&["--state-dir", "state", "--profile-dir", "profile"]).is_err());
         assert!(parse(&["--profile-dir"]).is_err());
+    }
+
+    #[test]
+    fn data_root_follows_package_not_payload_and_rejects_a_broken_marker() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let flat = root.join("flat");
+        std::fs::create_dir(&flat).unwrap();
+        assert_eq!(
+            portable_root(&flat.join("bili")).unwrap(),
+            flat.join("data")
+        );
+
+        let install = root.join("package");
+        let executable = install.join("versions/v-test").join(if cfg!(windows) {
+            "bili.exe"
+        } else {
+            "bin/bili"
+        });
+        std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+        let marker = install.join(bili_core::install::MARKER_FILE);
+        std::fs::write(&marker, b"invalid").unwrap();
+        assert!(portable_root(&executable).is_err());
+        std::fs::write(
+            marker,
+            serde_json::to_vec(&bili_core::install::Marker {
+                schema_version: bili_core::install::SCHEMA_VERSION,
+                layout_version: bili_core::install::LAYOUT_VERSION,
+                bootstrap_protocol: bili_core::install::BOOTSTRAP_PROTOCOL,
+                product: bili_core::update::Product::Gui,
+                target: update::identity().unwrap().target(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(portable_root(&executable).unwrap(), install.join("data"));
+    }
+
+    #[test]
+    fn portable_defaults_are_runtime_only_and_state_override_does_not_change_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("data");
+        let prefs_file = root.join("preferences/gui-preferences.json");
+        let prefs = GuiPrefs::load_portable(prefs_file.clone(), None).unwrap();
+        let state_override = temp.path().join("developer");
+        let config =
+            configuration(&prefs, Some(state_override.clone()), &root, "downloads").unwrap();
+        assert_eq!(config.state_dir, state_override);
+        assert_eq!(config.output_dir, root.join("downloads"));
+        assert!(
+            matches!(config.credential_store, bili_core::cookie::StorePolicy::Remember { directory, allow_plaintext_fallback: false } if directory == root.join("auth"))
+        );
+        prefs.save_checked().unwrap();
+        assert!(GuiPrefs::load_portable(prefs_file, None)
+            .unwrap()
+            .output
+            .is_none());
+    }
+
+    #[test]
+    fn state_import_does_not_overwrite_existing_state_or_use_an_uncommitted_legacy_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("state");
+        let legacy = temp.path().join("legacy");
+        std::fs::create_dir(&legacy).unwrap();
+        import_default_state(&target, Some(&legacy)).unwrap();
+        assert!(!target.exists());
+
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("queue.json"), b"portable bytes").unwrap();
+        std::fs::write(legacy.join("queue.json"), b"stale legacy bytes").unwrap();
+        import_default_state(&target, Some(&legacy)).unwrap();
+        assert_eq!(
+            std::fs::read(target.join("queue.json")).unwrap(),
+            b"portable bytes"
+        );
     }
 
     #[test]

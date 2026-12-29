@@ -612,6 +612,7 @@ async fn execute(core: &Core, cli: &Cli, config: &CoreConfig) -> Result<u8> {
                         sidecars: SidecarPolicy {
                             subtitles: subtitles.clone(),
                             danmaku: matches!(options.danmaku, Danmaku::Current),
+                            ..SidecarPolicy::default()
                         },
                         keep_temp: options.keep_temp,
                     };

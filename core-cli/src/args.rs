@@ -216,9 +216,9 @@ pub struct Download {
     #[arg(long)]
     pub hdr: Option<String>,
     /// all, none, comma-separated language labels, or track:ID,track:ID.
-    #[arg(long, default_value = "all")]
+    #[arg(long, default_value = "none")]
     pub subtitles: String,
-    #[arg(long, value_enum, default_value = "current")]
+    #[arg(long, value_enum, default_value = "none")]
     pub danmaku: Danmaku,
     #[arg(long, value_enum, default_value = "auto")]
     pub merge: MergeMode,

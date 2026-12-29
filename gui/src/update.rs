@@ -131,11 +131,11 @@ pub struct UpdateState {
 }
 
 impl UpdateState {
-    pub fn connected(runtime: &tokio::runtime::Handle) -> (Self, Owner) {
+    pub fn connected(runtime: &tokio::runtime::Handle, update_dir: PathBuf) -> (Self, Owner) {
         let (commands, receiver) = async_mpsc::channel(1);
         let (results_tx, results) = mpsc::channel();
         let (stop, stopped) = watch::channel(false);
-        let worker = runtime.spawn(serve(receiver, results_tx, stopped));
+        let worker = runtime.spawn(serve(receiver, results_tx, stopped, update_dir));
         (
             Self {
                 commands: Some(commands),
@@ -249,6 +249,7 @@ async fn serve(
     mut commands: async_mpsc::Receiver<Request>,
     results: mpsc::Sender<Result<Outcome, String>>,
     mut stop: watch::Receiver<bool>,
+    update_dir: PathBuf,
 ) {
     loop {
         let request = tokio::select! {
@@ -260,12 +261,12 @@ async fn serve(
             Request::Check { channel, automatic } => tokio::select! {
                 biased;
                 _ = stopped(&mut stop) => break,
-                result = check(channel, automatic) => match result {
+                result = check(channel, automatic, &update_dir) => match result {
                     Err(_) if automatic => Ok(Outcome { status: Status::Idle, notify: false }),
                     result => result,
                 },
             },
-            Request::Install(release) => install(&release, &mut stop).await,
+            Request::Install(release) => install(&release, &mut stop, &update_dir).await,
         };
         if results.send(result).is_err() || *stop.borrow() {
             break;
@@ -280,26 +281,26 @@ fn selected_channel(channel: UpdateChannel) -> Channel {
     }
 }
 
-fn reminders(identity: &Identity, channel: Channel) -> Result<ReminderStore, String> {
-    let project = directories::ProjectDirs::from("", "", "bili")
-        .ok_or_else(|| "无法定位更新设置目录。".to_owned())?;
-    Ok(ReminderStore::new(
-        project
-            .cache_dir()
-            .join("update")
+fn reminders(identity: &Identity, channel: Channel, update_dir: &Path) -> ReminderStore {
+    ReminderStore::new(
+        update_dir
             .join("gui")
             .join(identity.target().triple())
             .join(match channel {
                 Channel::Stable => "stable",
                 Channel::PreRelease => "pre-release",
             }),
-    ))
+    )
 }
 
-async fn check(channel: UpdateChannel, automatic: bool) -> Result<Outcome, String> {
+async fn check(
+    channel: UpdateChannel,
+    automatic: bool,
+    update_dir: &Path,
+) -> Result<Outcome, String> {
     let identity = identity()?;
     let channel = selected_channel(channel);
-    let store = reminders(&identity, channel)?;
+    let store = reminders(&identity, channel, update_dir);
     if automatic {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -335,13 +336,18 @@ async fn check(channel: UpdateChannel, automatic: bool) -> Result<Outcome, Strin
     Ok(Outcome { status, notify })
 }
 
-async fn install(release: &Release, stop: &mut watch::Receiver<bool>) -> Result<Outcome, String> {
+async fn install(
+    release: &Release,
+    stop: &mut watch::Receiver<bool>,
+    update_dir: &Path,
+) -> Result<Outcome, String> {
     let identity = identity()?;
     let executable = std::env::current_exe().map_err(|_| "无法定位当前安装。")?;
     InstallRoot::discover(&executable).map_err(install_error)?;
+    std::fs::create_dir_all(update_dir).map_err(|_| "无法创建更新临时目录。")?;
     let scratch = tempfile::Builder::new()
         .prefix("bili-gui-update-")
-        .tempdir()
+        .tempdir_in(update_dir)
         .map_err(|_| "无法创建更新临时目录。")?;
     let archive = scratch
         .path()
@@ -572,7 +578,11 @@ mod tests {
 
     #[tokio::test]
     async fn host_joins_the_idle_update_worker() {
-        let (mut state, owner) = UpdateState::connected(&tokio::runtime::Handle::current());
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut state, owner) = UpdateState::connected(
+            &tokio::runtime::Handle::current(),
+            scratch.path().join("update"),
+        );
         owner.finish().await;
         assert!(!state.poll());
         state.start(UpdateChannel::Stable);
@@ -588,7 +598,11 @@ mod tests {
             }
         })).unwrap();
         let release = Release::from(candidate);
-        let (mut state, owner) = UpdateState::connected(&tokio::runtime::Handle::current());
+        let scratch = tempfile::tempdir().unwrap();
+        let (mut state, owner) = UpdateState::connected(
+            &tokio::runtime::Handle::current(),
+            scratch.path().join("update"),
+        );
         let now = Instant::now();
         state.status = Status::Available(release.clone());
         state.last_automatic = Some(now);

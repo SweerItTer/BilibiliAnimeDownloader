@@ -169,8 +169,8 @@ Remembered login prefers the OS secure store. The default permits a warned plain
 | `--quality highest` or `--quality QUALITY_ID` | Default `highest`; otherwise an exact positive server quality-tier ID |
 | `--video-repr ID`, `--audio-repr ID` | Exact video/audio representation constraint |
 | `--codec CODEC`, `--hdr MODE` | Exact catalog codec/dynamic-range constraint |
-| `--subtitles all\|none\|LANGS\|track:ID,...` | Default `all`; comma-separated language labels or track IDs, never mixed |
-| `--danmaku current\|none` | Default `current`; save currently available comments, not historical snapshots |
+| `--subtitles all\|none\|LANGS\|track:ID,...` | Default `none`; opt in with `all`, comma-separated language labels, or track IDs, never mixed |
+| `--danmaku current\|none` | Default `none`; `current` saves currently available comments, not historical snapshots |
 | `--merge auto\|manual` | Default `auto`; `manual` leaves downloaded resources for a later managed `merge` |
 | `--jobs N` | Concurrent jobs; default 3 or config value, supported range 1–128 |
 | `--connections N` | Shared connection budget; default 6 or config value, supported range 1–256 |
@@ -180,7 +180,7 @@ Remembered login prefers the OS secure store. The default permits a warned plain
 
 `--list-resolutions` may use `--parts`, authentication and `--connections`. It conflicts with explicitly supplied `--output`, `--quality`, representation/codec/HDR constraints, subtitle/danmaku/merge options, `--jobs` and `--keep-temp`, including explicit values equal to their normal download defaults.
 
-Subtitle language labels and track IDs must match the source metadata. `all` succeeds if the source has no subtitle tracks; an explicitly requested missing track/language is reported. JSON subtitle tracks produce raw JSON and SRT; supplied ASS tracks are saved as ASS. Danmaku produces JSONL, XML and ASS files beside the media. These are separate files, not burned into the picture. Not every source has every attachment. Requested attachment failures are reported and make the command fail even when the video itself is usable.
+Subtitle language labels and track IDs must match the source metadata. `all` succeeds if the source has no subtitle tracks; an explicitly requested missing track or language is reported. The CLI saves one SRT per selected subtitle track and one ASS for danmaku. These are separate files, not burned into the video. A requested attachment failure produces a nonzero exit status even when the video is available.
 
 <a id="resume"></a>
 ## Inspect, interrupt and resume jobs

@@ -465,6 +465,25 @@ fn ordinary_video_fixture_keeps_every_part_and_normalizes_cover() {
     assert_eq!(selected.parts[0].reference.cid.get(), 92);
     assert_eq!(selected.duration_ms, Some(20_000));
 }
+
+#[test]
+fn video_page_ordinals_fall_back_to_original_order_without_wrapping() {
+    let payload = json!({"code":0,"data":{"aid":9,"pages":[
+        {"cid":91,"page":0},{"cid":92,"page":4_294_967_298u64},{"cid":93,"page":9}
+    ]}});
+    let item = parse_video_item(Aid::new(9).unwrap(), None, &payload).unwrap();
+    assert_eq!(
+        item.parts
+            .iter()
+            .map(|part| part.ordinal)
+            .collect::<Vec<_>>(),
+        [1, 2, 9]
+    );
+    let selected = select_video_part(item, Some(2)).unwrap();
+    assert_eq!(selected.parts[0].reference.cid.get(), 92);
+    assert_eq!(selected.source.unwrap().ordinal, 2);
+}
+
 #[test]
 fn public_ten_part_video_url_selects_its_second_part() {
     let url = "https://www.bilibili.com/video/BV17x411w7KC?p=2";

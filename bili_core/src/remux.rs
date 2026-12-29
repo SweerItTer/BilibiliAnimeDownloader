@@ -211,6 +211,7 @@ fn probe_stream(stream: &ffmpeg::Stream<'_>) -> ProbedStream {
 }
 
 /// Packet-copy local media into an MP4 container. Inputs are never modified.
+/// DASH takes a video input followed by an audio input only if audio was selected.
 /// Sequential legacy segments use FFmpeg's local concat demuxer, which enforces
 /// compatible stream layouts and advances timestamps across segments.
 pub fn remux(
@@ -224,8 +225,8 @@ pub fn remux(
     ffmpeg::init().map_err(|error| {
         ffmpeg_error(ErrorCode::NativeCapability, "FFmpeg initialization", error)
     })?;
-    if inputs.is_empty() || (topology == StreamTopology::Dash && inputs.len() != 2) {
-        return Err(remux_error());
+    if inputs.is_empty() || (topology == StreamTopology::Dash && inputs.len() > 2) {
+        return Err(CoreError::new(ErrorCode::Remux, "packet-copy input count"));
     }
     if output.to_string_lossy().contains("://")
         || output.exists()
@@ -295,6 +296,7 @@ pub fn remux(
     let mut maps = Vec::new();
     let mut output_index = 0usize;
     for (source_index, source) in sources.iter().enumerate() {
+        let first_output_index = output_index;
         for stream in source.streams() {
             let medium = stream.parameters().medium();
             if topology == StreamTopology::Dash
@@ -333,6 +335,14 @@ pub fn remux(
                 profile,
             ));
             output_index += 1;
+        }
+        if topology == StreamTopology::Dash && output_index == first_output_index {
+            let operation = if source_index == 0 {
+                "packet-copy DASH video stream missing"
+            } else {
+                "packet-copy DASH audio stream missing"
+            };
+            return Err(CoreError::new(ErrorCode::Remux, operation));
         }
     }
     if maps.is_empty() {

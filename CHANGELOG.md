@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+## [2.0.0] - 2026-12-29
+
+### ✨ Features
+
+- Manage downloads in a dedicated queue with full-width progress bars. Single downloads stay on one row; multi-download projects can be collapsed. The side panel shows an overview, saved files, media checks, and source information without shifting the queue.
+- Show the signed-in account's Bilibili avatar in the GUI.
+- Store GUI settings, download records, and update data in `data/` next to the launcher. Import legacy Windows settings and history without moving downloaded media. Remembered sign-in stays in the OS keyring and is not imported automatically. History still opens files at their original locations.
+- Save only the merged media by default. Subtitles and danmaku are opt-in. The GUI can save subtitles as SRT or ASS; danmaku is saved as one ASS file.
+
+### 🐞 Fixes
+
+- Keep the custom Windows title bar while using native Windows behavior for its controls and system menu.
+- Offer only qualities with usable media addresses and don't silently downgrade the requested quality. Recover audio from the selected quality's response when the initial catalog omits it, while still allowing legitimate video-only downloads.
+- Retry eligible failed remuxes from verified retained media, and distinguish transfer progress from media that is ready to open.
+
+### 📦 Build/Packaging
+
+- Publish the Windows x64 native GUI as a ZIP and the Linux x64 CLI as an archive.
+
 ## [2.0.0-alpha.9] - 2026-12-28
 
 ### ✨ Features

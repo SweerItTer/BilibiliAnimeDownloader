@@ -3,7 +3,7 @@ use super::{
     App, Page,
 };
 use crate::{
-    backend::{Operation, Outcome},
+    backend::{self, Operation, Outcome},
     prefs::{
         parse_download_threads, sanitize_download_rate, AppearanceMode, BackgroundScope, GuiPrefs,
         UpdateChannel, DOWNLOAD_THREADS_ERROR, THEMES,
@@ -15,11 +15,13 @@ use bili_core::{
     AuthSnapshot, SearchCategory,
 };
 use gpui::{
-    div, img, prelude::*, px, relative, AnyElement, Context, Div, ElementId, Entity, ObjectFit,
-    PathPromptOptions, RenderImage, SharedString, Window,
+    div, img, prelude::*, px, relative, AnyElement, Context, Div, DragMoveEvent, ElementId,
+    EmptyView, Entity, KeyDownEvent, MouseButton, ObjectFit, PathPromptOptions, Pixels, Point,
+    RenderImage, SharedString, Size, Stateful, Task, Window,
 };
 use gpui_component::{
     input::{Input, InputEvent, InputState},
+    slider::{Slider, SliderEvent, SliderState},
     switch::Switch,
 };
 use image::{imageops, RgbaImage};
@@ -30,6 +32,80 @@ use std::{
 };
 
 const UNCROPPED: [f32; 4] = [0., 0., 1., 1.];
+const MIN_CROP: f32 = 0.02;
+
+#[derive(Clone, Copy)]
+enum PreferenceSlider {
+    Transparency,
+    Brightness,
+    Blur,
+    Scale,
+}
+
+impl PreferenceSlider {
+    const ALL: [Self; 4] = [
+        Self::Transparency,
+        Self::Brightness,
+        Self::Blur,
+        Self::Scale,
+    ];
+
+    fn limits(self) -> (f32, f32, f32) {
+        match self {
+            Self::Transparency | Self::Blur => (0., 100., 1.),
+            Self::Brightness => (20., 100., 1.),
+            Self::Scale => (80., 130., 5.),
+        }
+    }
+
+    fn value(self, prefs: &GuiPrefs) -> f32 {
+        match self {
+            Self::Transparency => 100. - prefs.opacity,
+            Self::Brightness => prefs.background_brightness,
+            Self::Blur => prefs.blur,
+            Self::Scale => prefs.ui_scale * 100.,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CropPart {
+    Body,
+    Corner { right: bool, bottom: bool },
+}
+
+#[derive(Clone, Copy)]
+struct CropDrag {
+    initial: [f32; 4],
+    part: CropPart,
+}
+
+impl CropDrag {
+    fn adjusted(self, dx: f32, dy: f32) -> [f32; 4] {
+        fn resize(start: f32, length: f32, delta: f32, trailing: bool) -> (f32, f32) {
+            let end = (start + length).min(1.);
+            if trailing {
+                (
+                    start,
+                    (length + delta).clamp(MIN_CROP, (1. - start).max(MIN_CROP)),
+                )
+            } else {
+                let new_start = (start + delta).clamp(0., (end - MIN_CROP).max(0.));
+                (new_start, (end - new_start).max(MIN_CROP))
+            }
+        }
+
+        let [x, y, w, h] = self.initial;
+        match self.part {
+            CropPart::Body => [(x + dx).clamp(0., 1. - w), (y + dy).clamp(0., 1. - h), w, h],
+            CropPart::Corner { right, bottom } => {
+                let (x, w) = resize(x, w, dx, right);
+                let (y, h) = resize(y, h, dy, bottom);
+                [x, y, w, h]
+            }
+        }
+    }
+}
 
 #[derive(Clone, PartialEq)]
 struct BackgroundKey {
@@ -58,9 +134,11 @@ pub(super) struct PreferencesView {
     rate: Entity<InputState>,
     threads: Entity<InputState>,
     inputs_initialized: bool,
-    scale: Option<f32>,
     section: usize,
     crop: Option<[f32; 4]>,
+    crop_press: Point<Pixels>,
+    sliders: [Entity<SliderState>; 4],
+    background_save: Option<Task<()>>,
     background_loading: bool,
     background_key: Option<BackgroundKey>,
     background_images: Option<BackgroundImages>,
@@ -76,7 +154,19 @@ pub(super) struct PreferencesView {
 }
 
 impl PreferencesView {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<App>) -> Self {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<App>, opacity: f32) -> Self {
+        let sliders = PreferenceSlider::ALL.map(|kind| {
+            let (min, max, step) = kind.limits();
+            let slider = cx.new(|_| SliderState::new().min(min).max(max).step(step));
+            cx.subscribe(&slider, move |app, _, &SliderEvent::Change(value), cx| {
+                app.change_preference_slider(kind, value.start(), cx);
+            })
+            .detach();
+            slider
+        });
+        sliders[PreferenceSlider::Transparency as usize].update(cx, |slider, cx| {
+            slider.set_value(100. - opacity, window, cx);
+        });
         let threads = cx.new(|cx| InputState::new(window, cx).placeholder("1–128"));
         cx.subscribe_in(&threads, window, |_, _, event, _, cx| {
             if matches!(event, InputEvent::Change) {
@@ -89,9 +179,11 @@ impl PreferencesView {
             rate: cx.new(|cx| InputState::new(window, cx).placeholder("MiB/s")),
             threads,
             inputs_initialized: false,
-            scale: None,
             section: 0,
             crop: None,
+            crop_press: Point::default(),
+            sliders,
+            background_save: None,
             background_loading: false,
             background_key: None,
             background_images: None,
@@ -318,36 +410,13 @@ impl App {
         enabled: bool,
         cx: &mut Context<Self>,
         f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> AnyElement {
-        action_button(id, text, self.palette(), primary, enabled)
-            .when(enabled, |element| {
-                element.on_click(cx.listener(move |app, _, window, cx| {
-                    f(app, window, cx);
-                    cx.notify();
-                }))
-            })
-            .into_any_element()
-    }
-
-    fn toggle(
-        &self,
-        id: &'static str,
-        text: &'static str,
-        selected: bool,
-        cx: &mut Context<Self>,
-        change: impl Fn(&mut Self) + 'static,
-    ) -> AnyElement {
-        self.preference_button(
-            id,
-            format!("{} {text}", if selected { "✓" } else { "○" }),
-            false,
-            true,
-            cx,
-            move |app, _, cx| {
-                change(app);
-                app.persist(cx);
-            },
-        )
+    ) -> Stateful<Div> {
+        action_button(id, text, self.palette(), primary, enabled).when(enabled, |element| {
+            element.on_click(cx.listener(move |app, _, window, cx| {
+                f(app, window, cx);
+                cx.notify();
+            }))
+        })
     }
 
     fn preference_switch(
@@ -385,41 +454,12 @@ impl App {
             )
     }
 
-    fn setting_value(
-        &self,
-        id: &'static str,
-        display: String,
-        value: f32,
-        (min, max, step): (f32, f32, f32),
-        cx: &mut Context<Self>,
-        change: impl Fn(&mut Self, f32, &mut Context<Self>) + Copy + 'static,
-    ) -> Div {
-        row()
-            .child(label(display))
-            .child(self.preference_button(
-                (id, 0usize),
-                "−",
-                false,
-                value > min,
-                cx,
-                move |app, _, cx| change(app, (value - step).max(min), cx),
-            ))
-            .child(self.preference_button(
-                (id, 1usize),
-                "+",
-                false,
-                value < max,
-                cx,
-                move |app, _, cx| change(app, (value + step).min(max), cx),
-            ))
-    }
-
     fn choose_path(&mut self, background: bool, window: &Window, cx: &mut Context<Self>) {
         self.native_picker_open = true;
         let prompt = if background {
             "选择背景图片"
         } else {
-            "选择下载目录"
+            "选择默认下载目录"
         };
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: background,
@@ -444,6 +484,7 @@ impl App {
                                 app.settings.output.update(cx, |input, cx| {
                                     input.set_value(path.display().to_string(), window, cx)
                                 });
+                                app.request(Operation::ValidateOutput(path), cx);
                             }
                         }
                     }
@@ -472,6 +513,7 @@ impl App {
             self.settings.threads.update(cx, |input, cx| {
                 input.set_value(self.prefs.default_download_threads.to_string(), window, cx)
             });
+            self.sync_preference_sliders(window, cx);
         }
         let p = self.palette();
         let mut tabs = row();
@@ -587,13 +629,14 @@ impl App {
                 false,
                 true,
                 cx,
-                |app, _, cx| {
+                |app, window, cx| {
                     let default = GuiPrefs::default();
                     app.prefs.theme = default.theme;
                     app.prefs.appearance = default.appearance;
                     app.prefs.background = default.background;
                     app.prefs.crop = default.crop;
                     app.prefs.opacity = default.opacity;
+                    drop(app.settings.background_save.take());
                     app.prefs.blur = default.blur;
                     app.prefs.background_brightness = default.background_brightness;
                     app.prefs.background_scope = default.background_scope;
@@ -602,11 +645,270 @@ impl App {
                     app.prefs.ui_scale = default.ui_scale;
                     app.prefs.start_page = default.start_page;
                     app.prefs.confirm_close = default.confirm_close;
-                    app.settings.scale = None;
                     app.settings.crop = None;
+                    app.sync_preference_sliders(window, cx);
                     app.persist(cx);
                 },
             )))
+    }
+
+    fn sync_preference_sliders(&self, window: &mut Window, cx: &mut Context<Self>) {
+        for kind in PreferenceSlider::ALL {
+            self.settings.sliders[kind as usize].update(cx, |slider, cx| {
+                slider.set_value(kind.value(&self.prefs), window, cx);
+            });
+        }
+    }
+
+    fn change_preference_slider(
+        &mut self,
+        kind: PreferenceSlider,
+        value: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let (target, value) = match kind {
+            PreferenceSlider::Transparency => (&mut self.prefs.opacity, 100. - value),
+            PreferenceSlider::Brightness => (&mut self.prefs.background_brightness, value),
+            PreferenceSlider::Blur => (&mut self.prefs.blur, value),
+            PreferenceSlider::Scale => {
+                // Keep the layout unchanged until the user applies the draft.
+                cx.notify();
+                return;
+            }
+        };
+        if *target == value {
+            return;
+        }
+        *target = value;
+        cx.notify();
+
+        // Repaint immediately; only the last change needs a disk write.
+        let delay = cx.background_executor().timer(Duration::from_millis(200));
+        self.settings.background_save = Some(cx.spawn(async move |app, cx| {
+            delay.await;
+            let _ = app.update(cx, |app, _| {
+                if !app.closing {
+                    app.prefs.save();
+                }
+            });
+        }));
+    }
+
+    fn render_preference_slider(
+        &self,
+        kind: PreferenceSlider,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let slider = &self.settings.sliders[kind as usize];
+        let value = slider.read(cx).value().start();
+        let (id, title) = match kind {
+            PreferenceSlider::Transparency => ("background-opacity", "背景图透明度"),
+            PreferenceSlider::Brightness => ("background-brightness", "亮度"),
+            PreferenceSlider::Blur => ("background-blur", "模糊程度"),
+            PreferenceSlider::Scale => ("ui-scale", "界面缩放"),
+        };
+        div()
+            .id(id)
+            .focusable()
+            .tab_stop(true)
+            .rounded(px(4.))
+            .border_1()
+            .border_color(gpui::rgba(0))
+            .focus(move |el| el.border_color(p.accent))
+            .px_2()
+            .py_1()
+            .on_key_down(cx.listener(move |app, event: &KeyDownEvent, window, cx| {
+                let slider = &app.settings.sliders[kind as usize];
+                let (min, max, step) = kind.limits();
+                let current = slider.read(cx).value().start();
+                let value = match event.keystroke.key.as_str() {
+                    "left" | "down" => (current - step).max(min),
+                    "right" | "up" => (current + step).min(max),
+                    "home" => min,
+                    "end" => max,
+                    _ => return,
+                };
+                slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
+                app.change_preference_slider(kind, value, cx);
+                cx.stop_propagation();
+            }))
+            .child(
+                row()
+                    .justify_between()
+                    .child(label(title))
+                    .child(label(format!("{value:.0}%"))),
+            )
+            .child(Slider::new(slider).bg(p.accent).text_color(p.accent))
+            .when(matches!(kind, PreferenceSlider::Transparency), |control| {
+                control.child(
+                    row()
+                        .justify_between()
+                        .child(note("0% 最明显", p))
+                        .child(note("100% 隐藏", p)),
+                )
+            })
+    }
+
+    fn crop_target(
+        &self,
+        id: usize,
+        drag: CropDrag,
+        size: Size<Pixels>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let app = cx.entity().downgrade();
+        div()
+            .id(("crop-target", id))
+            .absolute()
+            .border_2()
+            .border_color(p.accent)
+            .block_mouse_except_scroll()
+            .focusable()
+            .tab_stop(true)
+            .focus(move |el| el.border_color(p.on_accent))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|app, event: &gpui::MouseDownEvent, _, _| {
+                    app.settings.crop_press = event.position;
+                }),
+            )
+            .on_drag(drag, move |drag, _, window, cx| {
+                // Include the movement that crossed GPUI's drag threshold.
+                let _ = app.update(cx, |app, cx| {
+                    app.move_crop(*drag, window.mouse_position(), size, cx);
+                });
+                cx.new(|_| EmptyView)
+            })
+            .on_key_down(cx.listener(move |app, event: &KeyDownEvent, _, cx| {
+                let delta = match event.keystroke.key.as_str() {
+                    "left" => (-MIN_CROP, 0.),
+                    "right" => (MIN_CROP, 0.),
+                    "up" => (0., -MIN_CROP),
+                    "down" => (0., MIN_CROP),
+                    _ => return,
+                };
+                if let Some(crop) = &mut app.settings.crop {
+                    *crop = CropDrag {
+                        initial: *crop,
+                        part: drag.part,
+                    }
+                    .adjusted(delta.0, delta.1);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
+    }
+
+    fn move_crop(
+        &mut self,
+        drag: CropDrag,
+        position: Point<Pixels>,
+        size: Size<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(crop) = &mut self.settings.crop {
+            let delta = position - self.settings.crop_press;
+            let next = drag.adjusted(delta.x / size.width, delta.y / size.height);
+            if *crop != next {
+                *crop = next;
+                cx.notify();
+            }
+        }
+    }
+
+    fn render_crop_preview(
+        &self,
+        images: &BackgroundImages,
+        crop: [f32; 4],
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let [x, y, w, h] = crop;
+        let (source_w, source_h) = images.source.dimensions();
+        let aspect = source_w as f32 / source_h as f32;
+        let width = (260. * aspect).min(420.);
+        let height = width / aspect;
+        let size = gpui::size(px(width), px(height));
+        let handle = 14_f32.min(width / 3.).min(height / 3.);
+        let shadow = |x, y, w, h| {
+            div()
+                .absolute()
+                .left(relative(x))
+                .top(relative(y))
+                .w(relative(w))
+                .h(relative(h))
+                .bg(gpui::rgba(0x00000066))
+        };
+        div()
+            .relative()
+            .w(size.width)
+            .h(size.height)
+            .on_drag_move(cx.listener(|app, event: &DragMoveEvent<CropDrag>, _, cx| {
+                let drag = *event.drag(cx);
+                app.move_crop(drag, event.event.position, event.bounds.size, cx);
+            }))
+            .child(
+                img(images.preview.clone())
+                    .size_full()
+                    .object_fit(ObjectFit::Fill),
+            )
+            .child(shadow(0., 0., 1., y))
+            .child(shadow(0., y + h, 1., (1. - y - h).max(0.)))
+            .child(shadow(0., y, x, h))
+            .child(shadow(x + w, y, (1. - x - w).max(0.), h))
+            .child(
+                self.crop_target(
+                    0,
+                    CropDrag {
+                        initial: crop,
+                        part: CropPart::Body,
+                    },
+                    size,
+                    p,
+                    cx,
+                )
+                .left(relative(x))
+                .top(relative(y))
+                .w(relative(w))
+                .h(relative(h))
+                .cursor_grab(),
+            )
+            .children(
+                [(false, false), (true, false), (false, true), (true, true)]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (right, bottom))| {
+                        let left = if right {
+                            (x + w) * width
+                        } else {
+                            x * width - handle
+                        };
+                        let top = if bottom {
+                            (y + h) * height
+                        } else {
+                            y * height - handle
+                        };
+                        self.crop_target(
+                            i + 1,
+                            CropDrag {
+                                initial: crop,
+                                part: CropPart::Corner { right, bottom },
+                            },
+                            size,
+                            p,
+                            cx,
+                        )
+                        .left(px(left.clamp(0., width - handle)))
+                        .top(px(top.clamp(0., height - handle)))
+                        .size(px(handle))
+                        .rounded(px(3.))
+                        .bg(p.surface)
+                        .when(right == bottom, |el| el.cursor_nwse_resize())
+                        .when(right != bottom, |el| el.cursor_nesw_resize())
+                    }),
+            )
     }
 
     fn render_background(&mut self, cx: &mut Context<Self>) -> Div {
@@ -630,14 +932,26 @@ impl App {
             ))
             .child(
                 row()
-                    .child(self.preference_button(
-                        "background-choose",
-                        "选择图片",
-                        true,
-                        !self.native_picker_open,
-                        cx,
-                        |app, window, cx| app.choose_path(true, window, cx),
-                    ))
+                    .child(
+                        self.preference_button(
+                            "background-choose",
+                            "选择图片",
+                            true,
+                            !self.native_picker_open,
+                            cx,
+                            |app, window, cx| app.choose_path(true, window, cx),
+                        )
+                        .flex_row_reverse()
+                        .gap_2()
+                        .child(crate::icons::glyph(
+                            "icons/folder-open.svg",
+                            if self.native_picker_open {
+                                p.muted
+                            } else {
+                                p.on_accent
+                            },
+                        )),
+                    )
                     .child(self.preference_button(
                         "background-crop",
                         "裁剪图片",
@@ -646,19 +960,27 @@ impl App {
                         cx,
                         |app, _, _| app.settings.crop = Some(app.prefs.crop),
                     ))
-                    .child(self.preference_button(
-                        "background-remove",
-                        "移除背景",
-                        false,
-                        exists,
-                        cx,
-                        |app, _, cx| {
-                            app.prefs.background = None;
-                            app.prefs.crop = UNCROPPED;
-                            app.settings.crop = None;
-                            app.persist(cx);
-                        },
-                    )),
+                    .child(
+                        self.preference_button(
+                            "background-remove",
+                            "移除背景",
+                            false,
+                            exists,
+                            cx,
+                            |app, _, cx| {
+                                app.prefs.background = None;
+                                app.prefs.crop = UNCROPPED;
+                                app.settings.crop = None;
+                                app.persist(cx);
+                            },
+                        )
+                        .flex_row_reverse()
+                        .gap_2()
+                        .child(crate::icons::glyph(
+                            "icons/trash.svg",
+                            if exists { p.text } else { p.muted },
+                        )),
+                    ),
             );
         if self.settings.background_loading {
             panel = panel.child(note("正在读取并处理图片…", p));
@@ -673,65 +995,13 @@ impl App {
                 .as_ref()
                 .filter(|_| can_crop)
             {
-                let [x, y, w, h] = crop;
-                let (width, height) = images.source.dimensions();
-                let aspect = width as f32 / height as f32;
-                let width = (260. * aspect).min(420.);
                 panel = panel
                     .child(label("裁剪预览"))
                     .child(note(
-                        "调整左、上、宽、高，可使用键盘操作。应用前不改变当前背景。",
+                        "拖动四角调整范围，拖动选区移动；也可用 Tab 和方向键微调。应用前不改变背景。",
                         p,
                     ))
-                    .child(
-                        div()
-                            .relative()
-                            .w(px(width))
-                            .h(px(width / aspect))
-                            .child(
-                                img(images.preview.clone())
-                                    .size_full()
-                                    .object_fit(ObjectFit::Fill),
-                            )
-                            .child(
-                                div()
-                                    .absolute()
-                                    .left(relative(x))
-                                    .top(relative(y))
-                                    .w(relative(w))
-                                    .h(relative(h))
-                                    .border_2()
-                                    .border_color(p.accent),
-                            ),
-                    );
-                for (i, (id, text)) in [
-                    ("crop-x", "左"),
-                    ("crop-y", "上"),
-                    ("crop-width", "宽"),
-                    ("crop-height", "高"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let min = if i < 2 { 0. } else { 0.02 };
-                    let max = if i < 2 {
-                        1. - crop[i + 2]
-                    } else {
-                        1. - crop[i - 2]
-                    };
-                    panel = panel.child(self.setting_value(
-                        id,
-                        format!("{text} {:.0}%", crop[i] * 100.),
-                        crop[i],
-                        (min, max, 0.02),
-                        cx,
-                        move |app, value, _| {
-                            if let Some(crop) = &mut app.settings.crop {
-                                crop[i] = value;
-                            }
-                        },
-                    ));
-                }
+                    .child(self.render_crop_preview(images, crop, p, cx));
                 return panel.child(
                     row()
                         .child(self.preference_button(
@@ -786,46 +1056,21 @@ impl App {
                 },
             ));
         }
-        panel
-            .child(scopes)
-            .child(self.setting_value(
-                "background-opacity",
-                format!("不透明度 {:.0}%", self.prefs.opacity),
-                self.prefs.opacity,
-                (0., 100., 1.),
-                cx,
-                |app, value, cx| {
-                    app.prefs.opacity = value;
-                    app.persist(cx);
-                },
-            ))
-            .child(self.setting_value(
-                "background-brightness",
-                format!("亮度 {:.0}%", self.prefs.background_brightness),
-                self.prefs.background_brightness,
-                (20., 100., 1.),
-                cx,
-                |app, value, cx| {
-                    app.prefs.background_brightness = value;
-                    app.persist(cx);
-                },
-            ))
-            .child(self.setting_value(
-                "background-blur",
-                format!("模糊程度 {:.0}%", self.prefs.blur),
-                self.prefs.blur,
-                (0., 100., 1.),
-                cx,
-                |app, value, cx| {
-                    app.prefs.blur = value;
-                    app.persist(cx);
-                },
-            ))
+        panel.child(scopes).children(
+            [
+                PreferenceSlider::Transparency,
+                PreferenceSlider::Brightness,
+                PreferenceSlider::Blur,
+            ]
+            .map(|kind| self.render_preference_slider(kind, p, cx)),
+        )
     }
 
     fn render_download_prefs(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
         let path = PathBuf::from(self.settings.output.read(cx).value().trim());
+        let destination_ready =
+            self.ready && !self.pending && !self.closing && !self.native_picker_open;
         let rate = self
             .settings
             .rate
@@ -837,9 +1082,9 @@ impl App {
             .filter(|rate| (0. ..=crate::prefs::MAX_DOWNLOAD_RATE_MIB).contains(rate));
         let threads = parse_download_threads(self.settings.threads.read(cx).value().as_ref());
         card(p)
-            .child(heading("下载位置", p))
+            .child(heading("默认下载位置", p))
             .child(note(
-                "请输入或选择绝对目录。只影响后续新任务，已有任务保持原路径。",
+                "选择文件夹后立即应用；手动输入绝对路径后请点击「应用」。只影响后续新任务。",
                 p,
             ))
             .child(Input::new(&self.settings.output))
@@ -847,22 +1092,42 @@ impl App {
                 row()
                     .child(self.preference_button(
                         "output-choose",
-                        "选择文件夹",
+                        "选择默认文件夹",
                         false,
-                        !self.native_picker_open,
+                        destination_ready,
                         cx,
                         |app, window, cx| app.choose_path(false, window, cx),
                     ))
                     .child(self.preference_button(
                         "output-apply",
-                        "应用保存位置",
+                        "应用",
                         true,
-                        self.ready && !self.pending && path.is_absolute() && path != self.output,
+                        destination_ready
+                            && path.is_absolute()
+                            && self.prefs.output.as_ref() != Some(&path),
                         cx,
                         move |app, _, cx| app.request(Operation::ValidateOutput(path.clone()), cx),
                     )),
             )
-            .child(note(format!("当前生效：{}", self.output.display()), p))
+            .child(
+                row()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(note(format!("当前生效：{}", self.output.display()), p)),
+                    )
+                    .child(self.preference_button(
+                        "output-open",
+                        "打开目录",
+                        false,
+                        destination_ready,
+                        cx,
+                        |app, _, cx| {
+                            app.request(Operation::OpenOutputDirectory(app.output.clone()), cx);
+                        },
+                    )),
+            )
             .child(label("默认下载限速（MiB/s）"))
             .child(
                 row()
@@ -922,33 +1187,30 @@ impl App {
 
     fn render_layout(&self, cx: &mut Context<Self>) -> Div {
         let p = self.palette();
-        let scale = self.settings.scale.unwrap_or(self.prefs.ui_scale);
+        let scale = self.settings.sliders[PreferenceSlider::Scale as usize]
+            .read(cx)
+            .value()
+            .start()
+            / 100.;
         card(p)
             .child(heading("界面与动效", p))
-            .child(row().child(self.toggle(
+            .child(row().child(self.preference_switch(
                 "reduced-motion",
                 "减少动态效果",
                 self.prefs.reduced_motion,
                 cx,
-                |app| app.prefs.reduced_motion = !app.prefs.reduced_motion,
+                |app, checked| app.prefs.reduced_motion = checked,
             )))
             .child(note("减少过渡和循环动效；状态与进度仍实时更新。", p))
-            .child(row().child(self.toggle(
+            .child(row().child(self.preference_switch(
                 "compact-list",
                 "紧凑列表",
                 self.prefs.compact,
                 cx,
-                |app| app.prefs.compact = !app.prefs.compact,
+                |app, checked| app.prefs.compact = checked,
             )))
             .child(note("缩小界面间距，适合小屏或任务较多时。", p))
-            .child(self.setting_value(
-                "ui-scale",
-                format!("界面缩放 {:.0}%", scale * 100.),
-                scale,
-                (0.8, 1.3, 0.05),
-                cx,
-                |app, value, _| app.settings.scale = Some((value * 100.).round() / 100.),
-            ))
+            .child(self.render_preference_slider(PreferenceSlider::Scale, p, cx))
             .child(row().child(self.preference_button(
                 "ui-scale-apply",
                 "应用缩放",
@@ -957,16 +1219,15 @@ impl App {
                 cx,
                 move |app, _, cx| {
                     app.prefs.ui_scale = scale;
-                    app.settings.scale = None;
                     app.persist(cx);
                 },
             )))
-            .child(row().child(self.toggle(
+            .child(row().child(self.preference_switch(
                 "confirm-close",
-                "关闭窗口前先确认",
+                "有排队或进行中的任务时，退出前先确认",
                 self.prefs.confirm_close,
                 cx,
-                |app| app.prefs.confirm_close = !app.prefs.confirm_close,
+                |app, checked| app.prefs.confirm_close = checked,
             )))
             .child(row().child(self.preference_switch(
                 "check-clipboard",
@@ -1106,25 +1367,25 @@ impl App {
                 .child(
                     card(p)
                         .child(heading("更新设置", p))
-                        .child(row().child(self.toggle(
+                        .child(row().child(self.preference_switch(
                             "automatic-check",
                             "自动检查更新（每天最多一次）",
                             self.prefs.update.check_updates,
                             cx,
-                            |app| {
-                                app.prefs.update.check_updates = !app.prefs.update.check_updates;
-                                if app.prefs.update.check_updates && app.updates.automatic_due() {
+                            |app, checked| {
+                                app.prefs.update.check_updates = checked;
+                                if checked && app.updates.automatic_due() {
                                     app.updates.automatic(app.prefs.update_channel());
                                 }
                             },
                         )))
                         .when(installable, |view| {
-                            view.child(row().child(self.toggle(
+                            view.child(row().child(self.preference_switch(
                                 "automatic-install",
                                 "自动安装更新（重启应用后生效）",
                                 self.prefs.update.auto_update,
                                 cx,
-                                |app| app.prefs.update.auto_update = !app.prefs.update.auto_update,
+                                |app, checked| app.prefs.update.auto_update = checked,
                             )))
                         })
                         .child(note("更新通道决定检查稳定版还是包含预发布的 Beta。", p))
@@ -1167,6 +1428,12 @@ impl App {
         if self.pending {
             self.settings.action = Some(action);
         }
+    }
+
+    pub(super) fn open_logout(&mut self, cx: &mut Context<Self>) {
+        self.open_account(None, cx);
+        self.settings.adding = false;
+        self.settings.confirm_logout = self.auth.as_ref().is_some_and(|auth| auth.logged_in);
     }
 
     pub(super) fn render_accounts(
@@ -1345,14 +1612,22 @@ impl App {
                         |app, _, _| app.settings.confirm_logout = false,
                     ));
             } else {
-                actions = actions.child(self.preference_button(
-                    "logout",
-                    "退出登录",
-                    false,
-                    available,
-                    cx,
-                    |app, _, _| app.settings.confirm_logout = true,
-                ));
+                actions = actions.child(
+                    self.preference_button(
+                        "logout",
+                        "退出登录",
+                        false,
+                        available,
+                        cx,
+                        |app, _, _| app.settings.confirm_logout = true,
+                    )
+                    .flex_row_reverse()
+                    .gap_2()
+                    .child(crate::icons::glyph(
+                        "icons/log-out.svg",
+                        if available { p.text } else { p.muted },
+                    )),
+                );
             }
             return scroll(
                 "accounts-scroll",
@@ -1565,18 +1840,22 @@ impl App {
         cx.notify();
     }
 
-    pub(super) fn set_default_output(
-        &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn set_default_output(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.prefs.output.replace(path.clone());
+        if let Err(error) = self.prefs.save_checked() {
+            self.prefs.output = previous;
+            self.error = Some(format!(
+                "无法保存默认下载目录，仍使用原目录。{}",
+                backend::error_message(&error)
+            ));
+            cx.notify();
+            return;
+        }
         self.settings.output.update(cx, |input, cx| {
             input.set_value(path.display().to_string(), window, cx)
         });
-        self.output = path.clone();
-        self.prefs.output = Some(path);
-        self.persist(cx);
+        self.output = path;
+        cx.notify();
     }
 
     /// Persist `path` as the default for one content category, keyed by the
@@ -1616,6 +1895,7 @@ impl App {
     ) -> Option<Outcome> {
         match outcome {
             Outcome::Output(path) => self.set_default_output(path, window, cx),
+            Outcome::LocationFailed { path, error } => self.report_location_failure(&path, &error),
             Outcome::Auth(mut snapshot) => {
                 snapshot.qr = None;
                 snapshot.qr_status = None;
@@ -1672,5 +1952,62 @@ impl App {
         }
         cx.notify();
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crop_drag_corners_bounds_and_body() {
+        let initial = [0.25, 0.25, 0.5, 0.5];
+        let check = |actual: [f32; 4], expected: [f32; 4]| {
+            for (actual, expected) in actual.into_iter().zip(expected) {
+                assert!(
+                    (actual - expected).abs() < 0.000_01,
+                    "{actual} != {expected}"
+                );
+            }
+        };
+        for (right, bottom, expected) in [
+            (false, false, [0.375, 0.125, 0.375, 0.625]),
+            (true, false, [0.25, 0.125, 0.625, 0.625]),
+            (false, true, [0.375, 0.25, 0.375, 0.375]),
+            (true, true, [0.25, 0.25, 0.625, 0.375]),
+        ] {
+            let drag = CropDrag {
+                initial,
+                part: CropPart::Corner { right, bottom },
+            };
+            check(drag.adjusted(0.125, -0.125), expected);
+            let dx = if right { 2. } else { -2. };
+            let dy = if bottom { 2. } else { -2. };
+            check(
+                drag.adjusted(dx, dy),
+                [
+                    if right { 0.25 } else { 0. },
+                    if bottom { 0.25 } else { 0. },
+                    0.75,
+                    0.75,
+                ],
+            );
+            check(
+                drag.adjusted(-dx, -dy),
+                [
+                    if right { 0.25 } else { 0.75 - MIN_CROP },
+                    if bottom { 0.25 } else { 0.75 - MIN_CROP },
+                    MIN_CROP,
+                    MIN_CROP,
+                ],
+            );
+        }
+        let body = CropDrag {
+            initial,
+            part: CropPart::Body,
+        };
+        check(body.adjusted(0.125, -0.125), [0.375, 0.125, 0.5, 0.5]);
+        check(body.adjusted(2., -2.), [0.5, 0., 0.5, 0.5]);
+        check(body.adjusted(-2., 2.), [0., 0.5, 0.5, 0.5]);
     }
 }

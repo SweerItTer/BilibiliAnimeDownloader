@@ -292,16 +292,10 @@ jobs:
         if: needs.scope.outputs.run_cli == 'true'
         with:
           name: media-fixtures
-          path: target/media-fixtures
+          path: ${{ runner.os == 'Windows' && format('{0}/bili-media-fixtures', runner.temp) || 'target/media-fixtures' }}
       - name: Set corpus fixture directory (Linux)
         if: runner.os == 'Linux' && needs.scope.outputs.run_cli == 'true'
         run: echo "BILI_MEDIA_FIXTURES=$GITHUB_WORKSPACE/target/media-fixtures" >> "$GITHUB_ENV"
-      - name: Set corpus fixture directory (Windows)
-        if: runner.os == 'Windows' && needs.scope.outputs.run_cli == 'true'
-        shell: pwsh
-        run: |
-          $env:BILI_MEDIA_FIXTURES = Join-Path $env:GITHUB_WORKSPACE "target/media-fixtures"
-          Add-Content -Path $env:GITHUB_ENV -Value "BILI_MEDIA_FIXTURES=$env:BILI_MEDIA_FIXTURES"
       - name: Verify image toolchains match the checkout
         if: runner.os == 'Linux'
         shell: bash
@@ -375,6 +369,18 @@ jobs:
           $env:FFMPEG_DIR = Join-Path $env:GITHUB_WORKSPACE "target/native/${{ matrix.target }}"
           Add-Content -Path $env:GITHUB_ENV -Value "FFMPEG_DIR=$env:FFMPEG_DIR"
           Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $env:FFMPEG_DIR "bin")
+      - name: Set corpus fixture directory (Windows)
+        if: runner.os == 'Windows' && needs.scope.outputs.run_cli == 'true'
+        shell: pwsh
+        run: |
+          $corpus = Join-Path $env:RUNNER_TEMP "bili-media-fixtures"
+          foreach ($name in @("manifest.json", "h264-aac.mp4", "dash-video-1.mp4")) {
+            $path = Join-Path $corpus $name
+            if (!(Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Required media corpus file missing: $path"
+            }
+          }
+          Add-Content -Path $env:GITHUB_ENV -Value "BILI_MEDIA_FIXTURES=$corpus"
       # Use release codegen on Windows to keep the SDK import library within the MSVC object limit.
       - name: Run locked workspace tests with required media corpus
         if: needs.scope.outputs.scope == 'full'

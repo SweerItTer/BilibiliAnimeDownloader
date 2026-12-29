@@ -32,6 +32,13 @@ async fn invalid_content_and_untrusted_origins_fail_before_network() {
         })
         .await
         .is_err());
+    for url in [
+        "http://i0.hdslb.com/avatar.png",
+        "https://hdslb.com.evil.invalid/avatar.png",
+    ] {
+        let error = core.avatar(url.into()).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+    }
     core.shutdown(StopMode::Pause).await.unwrap();
     assert!(!temporary.path().join("absent-state").exists());
 }

@@ -21,4 +21,5 @@ pub use api::OfflineApiReplay;
 pub use auth::{AuthAction, AuthSnapshot};
 pub use domain::*;
 pub use service::Core;
+pub use state::import_legacy_state;
 pub use verification::{VerificationChallenge, VerificationProof, VerificationRequest};

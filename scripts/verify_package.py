@@ -17,7 +17,6 @@ import threading
 import time
 import uuid
 import zipfile
-import xml.etree.ElementTree as ET
 
 from package_metadata import (
     descriptor_name,
@@ -697,27 +696,8 @@ def verify_replacement_remux(executable, state_dir, fixture, output, probe_helpe
         raise ValueError("matched core SDK probe did not find both remuxed fixture streams")
 
 
-def danmaku_output_count(name, path):
+def danmaku_output_count(path):
     text = path.read_text(encoding="utf-8")
-    if name == "danmaku-raw":
-        rows = [json.loads(line) for line in text.splitlines()]
-        if any(not isinstance(row, dict)
-               or not isinstance(row.get("id"), str)
-               or not isinstance(row.get("text"), str)
-               or type(row.get("time_ms")) is not int or row["time_ms"] < 0
-               or type(row.get("mode")) is not int or row["mode"] < 0 for row in rows):
-            raise ValueError("malformed danmaku JSONL comment")
-        return len(rows)
-    if name == "danmaku-xml":
-        root = ET.fromstring(text)
-        metadata = {"chatserver", "chatid", "mission", "maxlimit", "state", "real_name", "source"}
-        if (root.tag != "i" or not metadata.issubset({child.tag for child in root})
-                or any(child.tag not in metadata | {"d"} for child in root)):
-            raise ValueError("malformed danmaku XML document")
-        comments = root.findall("d")
-        if any(len(comment.get("p", "").split(",")) != 8 or list(comment) for comment in comments):
-            raise ValueError("malformed danmaku XML comment")
-        return len(comments)
     section = None
     sections = {}
     count = 0
@@ -753,14 +733,17 @@ def validate_sidecar_outputs(components, output_dir):
     if not isinstance(components, list):
         raise ValueError("managed job contains a malformed sidecar result list")
     outcomes = []
-    danmaku = {}
+    produced = set()
+    output_dir = output_dir.resolve()
+    reported_paths = set()
     for component in components:
         if not isinstance(component, dict) or not isinstance(component.get("name"), str) or not component["name"]:
             raise ValueError("managed job contains a malformed sidecar result")
         omissions = component.get("omissions", 0)
         if not isinstance(omissions, int) or isinstance(omissions, bool) or omissions < 0:
             raise ValueError("sidecar result contains an invalid omission count")
-        item = {"name": component["name"], "omissions": omissions}
+        name = component["name"]
+        item = {"name": name, "omissions": omissions}
         if component.get("error") is not None:
             item["outcome"] = "failed"
         elif component.get("path") is None:
@@ -772,16 +755,21 @@ def validate_sidecar_outputs(components, output_dir):
             if candidate.is_symlink() or not candidate.is_file():
                 raise ValueError("managed sidecar path is missing or unsafe")
             path = candidate.resolve()
-            if not path.is_relative_to(output_dir.resolve()):
+            if not path.is_relative_to(output_dir):
                 raise ValueError("managed sidecar is outside the isolated output directory")
-            if component["name"] in {"danmaku-raw", "danmaku-xml", "danmaku-ass"}:
-                if component["name"] in danmaku:
-                    raise ValueError("duplicate managed danmaku result")
-                count = danmaku_output_count(component["name"], path)
-                danmaku[component["name"]] = (count, omissions)
-                item["count"] = count
-            elif path.stat().st_size <= 0:
-                raise ValueError("managed sidecar is empty")
+            if name == "danmaku-ass" and path.name.endswith(".danmaku.ass"):
+                identity = name
+                item["count"] = danmaku_output_count(path)
+            elif name.startswith("subtitle-") and name.endswith(("-srt", "-ass")):
+                identity, subtitle_format = name.rsplit("-", 1)
+                if path.suffix != f".{subtitle_format}" or path.stat().st_size <= 0:
+                    raise ValueError("managed subtitle file is empty or does not match its format")
+            else:
+                raise ValueError("unexpected managed sidecar type")
+            if identity in produced or path in reported_paths:
+                raise ValueError("multiple files or results for the same managed attachment")
+            produced.add(identity)
+            reported_paths.add(path)
             item.update({
                 "outcome": "produced",
                 "path": path.name,
@@ -789,12 +777,11 @@ def validate_sidecar_outputs(components, output_dir):
                 "sha256": sha256(path),
             })
         outcomes.append(item)
-    if danmaku:
-        if set(danmaku) != {"danmaku-raw", "danmaku-xml", "danmaku-ass"}:
-            raise ValueError("managed danmaku formats are incomplete")
-        raw, xml, ass = (danmaku[name] for name in ("danmaku-raw", "danmaku-xml", "danmaku-ass"))
-        if raw != xml or ass[0] + ass[1] != raw[0] + raw[1]:
-            raise ValueError("managed danmaku counts/omissions disagree")
+    for path in output_dir.rglob("*"):
+        if path.name.lower().endswith((".raw.json", ".danmaku.jsonl", ".danmaku.xml")):
+            raise ValueError("attachment intermediates remain in the output directory")
+        if path.suffix.lower() in {".srt", ".ass"} and path not in reported_paths:
+            raise ValueError("an unreported attachment remains in the output directory")
     return outcomes
 
 
@@ -806,6 +793,10 @@ def validate_managed_job(job, state_dir, output_dir):
     if any(component.get("error") is not None for component in components):
         raise ValueError("a requested media component failed")
     plan = job.get("plan") or {}
+    if (plan.get("sidecars") or {}).get("danmaku") and not any(
+            item["name"] == "danmaku-ass" and item["outcome"] == "produced"
+            for item in sidecar_outputs):
+        raise ValueError("requested danmaku did not produce its ASS attachment")
     fingerprint = plan.get("fingerprint")
     if not fingerprint or plan.get("schema_version") != 1:
         raise ValueError("completed result lacks its managed plan identity")
@@ -1264,6 +1255,7 @@ def verify_basic_live_media(executable, state_dir, output_dir, env, cwd, media_i
         raise ValueError("lowest video/audio pair exceeds the conservative sample budget")
     command = base + ["download", media_id, "--parts", "1", "--output", str(output_dir),
                       "--auth", "anonymous", "--merge", "auto",
+                      "--subtitles", "all", "--danmaku", "current",
                       "--video-repr", str(video["id"]), "--audio-repr", str(audio["id"])]
     creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
     with tempfile.TemporaryFile(mode="w+b") as stdout, tempfile.TemporaryFile(mode="w+b") as stderr:
@@ -1347,7 +1339,8 @@ def verify_live_media(executable, state_dir, output_dir, env, cwd, media_id, pro
     report["discovery"] = {"outcome": "passed", **discovery}
     base = [str(executable), "--state-dir", str(state_dir), "--json"]
     initial = base + ["download", media_id, "--parts", "1", "--output", str(output_dir),
-                      "--auth", "anonymous", "--merge", "auto"]
+                      "--auth", "anonymous", "--merge", "auto",
+                      "--subtitles", "all", "--danmaku", "current"]
     try:
         job_id, pause = interruptible_download(initial, env, cwd, state_dir)
     except RuntimeError as error:

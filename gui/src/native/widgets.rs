@@ -1,10 +1,16 @@
+use crate::icons::glyph;
 use crate::prefs::GuiPrefs;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    div, px, rgb, App, ClickEvent, Div, ElementId, InteractiveElement, ParentElement, Rgba,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, WindowControlArea,
+    div, px, rgb, Div, ElementId, InteractiveElement, ParentElement, Rgba, SharedString, Stateful,
+    StatefulInteractiveElement, Styled,
 };
+#[cfg(not(windows))]
+use gpui::{App, ClickEvent, Window};
 use gpui_component::StyledExt;
+
+pub(super) const CAPTION_HEIGHT: f32 = 32.;
+pub(super) const CAPTION_BUTTON_WIDTH: f32 = 40.;
 
 #[derive(Clone, Copy)]
 pub(super) struct Palette {
@@ -18,6 +24,7 @@ pub(super) struct Palette {
     pub tint: Rgba,
     pub on_accent: Rgba,
     pub danger: Rgba,
+    pub success: Rgba,
 }
 
 pub(super) fn palette(prefs: &GuiPrefs, dark: bool) -> Palette {
@@ -40,6 +47,7 @@ pub(super) fn palette(prefs: &GuiPrefs, dark: bool) -> Palette {
             tint: rgb(dark_tint),
             on_accent: rgb(dark_ink),
             danger: rgb(0xf1a8b5),
+            success: rgb(0x8bb69a),
         }
     } else {
         Palette {
@@ -53,6 +61,7 @@ pub(super) fn palette(prefs: &GuiPrefs, dark: bool) -> Palette {
             tint: rgb(light_tint),
             on_accent: rgb(0xffffff),
             danger: rgb(0x963d4f),
+            success: rgb(0x427757),
         }
     }
 }
@@ -73,6 +82,7 @@ pub(super) fn action_button(
     primary: bool,
     enabled: bool,
 ) -> Stateful<Div> {
+    let label = label.into();
     let (surface, text, border) = match (primary, enabled) {
         (_, false) => (p.surface, p.muted, p.surface),
         (true, true) => (p.accent, p.on_accent, p.accent),
@@ -101,41 +111,28 @@ pub(super) fn action_button(
                 })
                 .focus(move |s| s.border_color(p.accent))
         })
-        .child(label.into())
+        .when(!label.is_empty(), |el| el.child(label))
 }
 
-/// A window caption control.
-///
-/// It must stay unfocusable: a focusable div prevents the mouse-down default, which stops GPUI
-/// from recording the non-client press that performs the control on Windows.
-///
-/// On Windows, `window_control_area` lets the platform act once Windows identifies the control.
-/// GPUI 0.2.2 answers `WM_NCHITTEST` from the last dispatched mouse position rather than the
-/// queried point, so a click that arrives without a prior mouse move at the button is reported
-/// as client area. The click listener covers that path; it never doubles up, because a
-/// non-client press is consumed by the platform and is not dispatched as a click.
 pub(super) fn caption_button(
     id: &'static str,
-    label: &'static str,
-    area: WindowControlArea,
+    icon: &'static str,
     p: Palette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    #[cfg(not(windows))] on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
+    let button = div()
         .id(id)
         .flex()
         .flex_shrink_0()
         .items_center()
         .justify_center()
         .h_full()
-        .w(px(40.))
-        .text_sm()
-        .text_color(p.text)
+        .w(px(CAPTION_BUTTON_WIDTH))
         .cursor_pointer()
-        .hover(move |s| s.bg(p.tint))
-        .when(cfg!(windows), |el| el.window_control_area(area))
-        .on_click(on_click)
-        .child(label)
+        .hover(move |s| s.bg(p.tint));
+    #[cfg(not(windows))]
+    let button = button.on_click(on_click);
+    button.child(glyph(icon, p.text))
 }
 
 pub(super) fn heading(title: impl Into<SharedString>, p: Palette) -> Div {

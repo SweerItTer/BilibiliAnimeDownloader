@@ -583,16 +583,26 @@ pub enum SubtitleSelection {
     Languages(Vec<String>),
     Tracks(Vec<String>),
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleFormat {
+    #[default]
+    Srt,
+    Ass,
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidecarPolicy {
     pub subtitles: SubtitleSelection,
     pub danmaku: bool,
+    #[serde(default)]
+    pub subtitle_format: SubtitleFormat,
 }
 impl Default for SidecarPolicy {
     fn default() -> Self {
         Self {
-            subtitles: SubtitleSelection::All,
-            danmaku: true,
+            subtitles: SubtitleSelection::None,
+            danmaku: false,
+            subtitle_format: SubtitleFormat::default(),
         }
     }
 }
