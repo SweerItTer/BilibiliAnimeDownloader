@@ -5,6 +5,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Borrow,
     collections::HashSet,
     fmt,
     path::Path,
@@ -402,6 +403,12 @@ impl Api {
         let trailer = self.is_preview_episode(&part).await?;
         let raw = self.fetch_playurl(&part, 127).await?;
         let mut catalog = parse_catalog(part.clone(), &raw)?;
+        if catalog.advertised.is_empty() && catalog.representations.is_empty() {
+            return Err(CoreError::new(
+                ErrorCode::Unavailable,
+                "no stream representations returned",
+            ));
+        }
         allow_explicit_trailer(&mut catalog, trailer);
         let missing: Vec<u32> = if catalog.preview {
             Vec::new()
@@ -500,34 +507,37 @@ impl Api {
         default_output: &Path,
     ) -> Result<StreamPlan> {
         let catalog = self.quality_catalog(selection.part.clone()).await?;
-        let (video, mut audio) = catalog.select(&selection)?;
+        let video = select_video(&catalog, &selection)?.clone();
+        let mut audio = select_audio(&catalog, selection.audio_representation)?;
         let raw = self.fetch_playurl(&selection.part, video.quality).await?;
         let trailer = self.is_preview_episode(&selection.part).await?;
-        let current = parse_catalog(selection.part.clone(), &raw)?;
-        if current.preview && !trailer {
-            return Err(CoreError::new(
-                ErrorCode::Unavailable,
-                "only a restricted preview stream is available",
-            ));
-        }
-        let dash_video = dash_video_stream(&selection.part, &video, &raw);
-        if dash_video.is_none() {
+        let (topology, mut locators) = parse_locators(
+            &selection.part,
+            &video,
+            audio.as_ref(),
+            &raw,
+            trailer,
+            false,
+        )?;
+        if topology != StreamTopology::Dash {
             if selection.audio_representation.is_some() {
-                return Err(CoreError::new(
-                    ErrorCode::Unavailable,
-                    "requested audio representation unavailable",
-                ));
+                return Err(requested_audio_unavailable());
             }
             audio = None;
+        } else if audio.is_none() {
+            audio =
+                select_audio_from_response(&selection.part, &raw, selection.audio_representation)?;
+            if audio.is_some() {
+                (_, locators) = parse_locators(
+                    &selection.part,
+                    &video,
+                    audio.as_ref(),
+                    &raw,
+                    trailer,
+                    false,
+                )?;
+            }
         }
-        let locators = parse_locators(&selection.part, &video, audio.as_ref(), &raw, false)?;
-        let topology = if dash_video.is_some() {
-            StreamTopology::Dash
-        } else if raw_durl_count(&raw) > 1 {
-            StreamTopology::Sequential
-        } else {
-            StreamTopology::Direct
-        };
         let segments = locators
             .iter()
             .enumerate()
@@ -569,23 +579,15 @@ impl Api {
     pub(crate) async fn locators(&self, plan: &StreamPlan) -> Result<Vec<ResolvedLocator>> {
         let raw = self.fetch_playurl(&plan.part, plan.video.quality).await?;
         let trailer = self.is_preview_episode(&plan.part).await?;
-        let refreshed = parse_catalog(plan.part.clone(), &raw)?;
-        if refreshed.preview && !trailer {
-            return Err(CoreError::new(
-                ErrorCode::Unavailable,
-                "only a restricted preview stream is available",
-            ));
-        }
-        for chosen in std::iter::once(&plan.video).chain(plan.audio.iter()) {
-            if !refreshed.representations.iter().any(|r| r == chosen) {
-                return Err(CoreError::new(
-                    ErrorCode::RepresentationChanged,
-                    "selected representation changed",
-                ));
-            }
-        }
-        let locators = parse_locators(&plan.part, &plan.video, plan.audio.as_ref(), &raw, true)?;
-        Ok(locators)
+        parse_locators(
+            &plan.part,
+            &plan.video,
+            plan.audio.as_ref(),
+            &raw,
+            trailer,
+            true,
+        )
+        .map(|(_, locators)| locators)
     }
 
     async fn fetch_playurl(&self, part: &PartRef, qn: u32) -> Result<Value> {
@@ -1341,7 +1343,9 @@ fn parse_video_item(
             ordinal: page
                 .get("page")
                 .and_then(Value::as_u64)
-                .unwrap_or(index as u64 + 1) as u32,
+                .and_then(|ordinal| u32::try_from(ordinal).ok())
+                .filter(|ordinal| *ordinal > 0)
+                .unwrap_or(index as u32 + 1),
             title: text(page.get("part")).unwrap_or_else(|| title.clone()),
             duration_ms: duration_ms(page.get("duration")),
             preview: false,
@@ -1488,7 +1492,7 @@ fn accepted_description(video_info: &Value, id: u32) -> Option<String> {
     )
 }
 
-fn parse_catalog(part: PartRef, value: &Value) -> Result<QualityCatalog> {
+fn checked_play_info(value: &Value) -> Result<(&Value, &Value)> {
     api_result(value, "read quality catalog")?;
     let play = play_info(value);
     let video_info = play.get("video_info").unwrap_or(play);
@@ -1504,6 +1508,11 @@ fn parse_catalog(part: PartRef, value: &Value) -> Result<QualityCatalog> {
             "Bilibili content is region restricted",
         ));
     }
+    Ok((play, video_info))
+}
+
+fn parse_catalog(part: PartRef, value: &Value) -> Result<QualityCatalog> {
+    let (play, video_info) = checked_play_info(value)?;
     let mut reps = Vec::new();
     let mut advertised: Vec<QualityEntry> = Vec::new();
     let descriptions = video_info
@@ -1577,50 +1586,27 @@ fn parse_catalog(part: PartRef, value: &Value) -> Result<QualityCatalog> {
         }
     }
     let dash = video_info.get("dash");
-    if let Some(video) = dash.and_then(|d| d.get("video")).and_then(Value::as_array) {
-        for stream in video {
-            if let Some(r) = parse_representation(&part, stream, false) {
-                reps.push(r);
+    for stream in dash_video_streams(dash) {
+        if dash_track_usable(stream) {
+            if let Some(representation) = parse_representation(&part, stream, false) {
+                reps.push(representation);
             }
         }
     }
     if let Some(dash) = dash {
         for stream in dash_audio_streams(dash) {
-            if let Some(r) = parse_representation(&part, stream, true) {
-                reps.push(r);
+            if dash_track_usable(stream) {
+                if let Some(representation) = parse_representation(&part, stream, true) {
+                    reps.push(representation);
+                }
             }
         }
     }
-    if let Some(durl) = video_info
-        .get("durl")
-        .and_then(Value::as_array)
-        .and_then(|items| items.first())
-    {
-        let quality = video_info
-            .get("quality")
-            .and_then(Value::as_u64)
-            .or_else(|| durl.get("quality").and_then(Value::as_u64))
-            .unwrap_or(0);
-        if let Some(quality_id) = u32::try_from(quality).ok().filter(|id| *id > 0) {
-            if stream_url_present(durl) {
-                reps.push(RepresentationKey {
-                    part: part.clone(),
-                    id: quality_id as u64,
-                    quality: quality_id,
-                    codec: text(durl.get("codecs"))
-                        .or_else(|| text(durl.get("codec")))
-                        .unwrap_or_else(|| "unknown".into()),
-                    width: None,
-                    height: None,
-                    fps: None,
-                    dynamic_range: None,
-                    color: None,
-                    bandwidth: durl.get("bandwidth").and_then(Value::as_u64).unwrap_or(0),
-                    audio: false,
-                    sample_rate: None,
-                    channels: None,
-                    language: None,
-                });
+    let direct = direct_streams(video_info);
+    if let Some(first) = direct.first() {
+        if streams_usable(direct) {
+            if let Some(representation) = direct_representation(&part, video_info, first) {
+                reps.push(representation);
             }
         }
     }
@@ -1633,12 +1619,11 @@ fn parse_catalog(part: PartRef, value: &Value) -> Result<QualityCatalog> {
     unique.sort_by_key(|r| (r.audio, r.quality, r.id));
     let reps = unique;
     let preview = is_trial_play(play, video_info);
-    let returned = returned_video_qualities(video_info);
     for entry in &mut advertised {
-        entry.has_video_url = returned.contains(&entry.id);
+        entry.has_video_url = reps.iter().any(|r| !r.audio && r.quality == entry.id);
         entry.availability = if preview {
             Availability::PreviewOnly
-        } else if reps.iter().any(|r| !r.audio && r.quality == entry.id) {
+        } else if entry.has_video_url {
             Availability::Obtainable
         } else {
             Availability::Unknown
@@ -1657,16 +1642,10 @@ fn parse_catalog(part: PartRef, value: &Value) -> Result<QualityCatalog> {
                 },
                 requires_login: None,
                 requires_vip: None,
-                has_video_url: returned.contains(&r.quality),
+                has_video_url: true,
                 advertised_codecs: Vec::new(),
             });
         }
-    }
-    if advertised.is_empty() && reps.is_empty() {
-        return Err(CoreError::new(
-            ErrorCode::Unavailable,
-            "no stream representations returned",
-        ));
     }
     let revision = catalog_revision(&advertised, &reps)?;
     Ok(QualityCatalog {
@@ -1695,44 +1674,39 @@ fn explicit_bool(value: Option<&Value>) -> Option<bool> {
     }
 }
 
-// Only keep quality IDs, never URLs, in the public catalog. Metadata alone
-// does not demonstrate that this account was given a usable stream address.
-fn returned_video_qualities(info: &Value) -> std::collections::BTreeSet<u32> {
-    let mut returned = std::collections::BTreeSet::new();
-    if let Some(video) = info
-        .get("dash")
-        .and_then(|dash| dash.get("video"))
+fn direct_streams(info: &Value) -> &[Value] {
+    info.get("durl")
         .and_then(Value::as_array)
-    {
-        for stream in video {
-            if stream_url(stream).ok().flatten().is_some() {
-                if let Some(id) = stream
-                    .get("id")
-                    .and_then(Value::as_u64)
-                    .and_then(|n| u32::try_from(n).ok())
-                {
-                    returned.insert(id);
-                }
-            }
-        }
-    }
-    if let Some(stream) = info
-        .get("durl")
-        .and_then(Value::as_array)
-        .and_then(|streams| streams.first())
-    {
-        if stream_url(stream).ok().flatten().is_some() {
-            if let Some(id) = info
-                .get("quality")
-                .and_then(Value::as_u64)
-                .or_else(|| stream.get("quality").and_then(Value::as_u64))
-                .and_then(|n| u32::try_from(n).ok())
-            {
-                returned.insert(id);
-            }
-        }
-    }
-    returned
+        .map_or(&[], Vec::as_slice)
+}
+
+fn direct_representation(part: &PartRef, info: &Value, first: &Value) -> Option<RepresentationKey> {
+    let quality = |value: &Value| {
+        value
+            .get("quality")
+            .and_then(Value::as_u64)
+            .and_then(|id| u32::try_from(id).ok())
+            .filter(|id| *id > 0)
+    };
+    let id = quality(info).or_else(|| quality(first))?;
+    Some(RepresentationKey {
+        part: part.clone(),
+        id: id as u64,
+        quality: id,
+        codec: text(first.get("codecs"))
+            .or_else(|| text(first.get("codec")))
+            .unwrap_or_else(|| "unknown".into()),
+        width: None,
+        height: None,
+        fps: None,
+        dynamic_range: None,
+        color: None,
+        bandwidth: first.get("bandwidth").and_then(Value::as_u64).unwrap_or(0),
+        audio: false,
+        sample_rate: None,
+        channels: None,
+        language: None,
+    })
 }
 
 fn allow_explicit_trailer(catalog: &mut QualityCatalog, trailer: bool) {
@@ -1816,19 +1790,81 @@ fn dash_audio_streams(dash: &Value) -> Vec<&Value> {
     streams
 }
 
-fn dash_video_stream<'a>(
+fn select_audio_from_response(
     part: &PartRef,
-    video: &RepresentationKey,
-    raw: &'a Value,
+    raw: &Value,
+    representation: Option<u64>,
+) -> Result<Option<RepresentationKey>> {
+    let (_, info) = checked_play_info(raw)?;
+    let mut streams = info
+        .get("dash")
+        .into_iter()
+        .flat_map(dash_audio_streams)
+        .filter(|stream| dash_track_usable(stream))
+        .peekable();
+    let has_usable_audio = streams.peek().is_some();
+    let audio = preferred_audio(
+        streams.filter_map(|stream| parse_representation(part, stream, true)),
+        representation,
+    )?;
+    if audio.is_none() {
+        if representation.is_some() {
+            return Err(requested_audio_unavailable());
+        }
+        if has_usable_audio {
+            return Err(CoreError::new(
+                ErrorCode::Unavailable,
+                "audio stream available but not selectable",
+            ));
+        }
+    }
+    Ok(audio)
+}
+
+fn dash_video_streams(dash: Option<&Value>) -> &[Value] {
+    dash.and_then(|dash| dash.get("video"))
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+fn dash_segments(stream: &Value) -> Option<&[Value]> {
+    stream
+        .get("segments")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+}
+
+fn dash_track_usable(stream: &Value) -> bool {
+    streams_usable(dash_segments(stream).unwrap_or_else(|| std::slice::from_ref(stream)))
+}
+
+fn streams_usable(streams: &[Value]) -> bool {
+    !streams.is_empty()
+        && streams
+            .iter()
+            .all(|stream| matches!(stream_url(stream), Ok(Some(_))))
+}
+
+fn matching_dash_stream<'a>(
+    part: &PartRef,
+    key: &RepresentationKey,
+    streams: impl IntoIterator<Item = &'a Value>,
 ) -> Option<&'a Value> {
-    let play = play_info(raw);
-    play.get("video_info")
-        .unwrap_or(play)
-        .get("dash")?
-        .get("video")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|stream| parse_representation(part, stream, false).as_ref() == Some(video))
+    let mut matching = streams
+        .into_iter()
+        .filter(|stream| parse_representation(part, stream, key.audio).as_ref() == Some(key));
+    let first = matching.next()?;
+    // Keep a matching unusable entry for the locator error, but prefer a usable
+    // copy when the response repeats the same representation.
+    if let Some(second) = matching.next() {
+        [first, second]
+            .into_iter()
+            .chain(matching)
+            .find(|stream| dash_track_usable(stream))
+            .or(Some(first))
+    } else {
+        Some(first)
+    }
 }
 
 fn parse_locators(
@@ -1836,33 +1872,38 @@ fn parse_locators(
     video: &RepresentationKey,
     audio: Option<&RepresentationKey>,
     raw: &Value,
+    trailer: bool,
     for_transfer: bool,
-) -> Result<Vec<ResolvedLocator>> {
-    let play = play_info(raw);
-    let info = play.get("video_info").unwrap_or(play);
+) -> Result<(StreamTopology, Vec<ResolvedLocator>)> {
+    let (play, info) = checked_play_info(raw)?;
+    if is_trial_play(play, info) && !trailer {
+        return Err(CoreError::new(
+            ErrorCode::Unavailable,
+            "only a restricted preview stream is available",
+        ));
+    }
+    let dash = info.get("dash");
+    let videos = dash_video_streams(dash);
+    let durls = direct_streams(info);
     let mut out = Vec::new();
-    if let Some(stream) = dash_video_stream(part, video, raw) {
+    let topology = if let Some(stream) = matching_dash_stream(part, video, videos) {
         append_stream_locators(&mut out, stream, part, video, for_transfer)?;
         if let Some(audio) = audio {
-            let dash = info.get("dash").ok_or_else(|| {
-                CoreError::new(
-                    ErrorCode::RepresentationChanged,
-                    "selected audio stream changed",
-                )
-            })?;
-            let stream = dash_audio_streams(dash)
-                .into_iter()
-                .find(|s| parse_representation(part, s, true).as_ref() == Some(audio))
-                .ok_or_else(|| {
-                    CoreError::new(
-                        ErrorCode::RepresentationChanged,
-                        "selected audio stream changed",
-                    )
-                })?;
+            let stream =
+                matching_dash_stream(part, audio, dash.into_iter().flat_map(dash_audio_streams))
+                    .ok_or_else(|| {
+                        CoreError::new(
+                            ErrorCode::RepresentationChanged,
+                            "selected audio stream changed",
+                        )
+                    })?;
             append_stream_locators(&mut out, stream, part, audio, for_transfer)?;
         }
-    } else if let Some(durls) = info.get("durl").and_then(Value::as_array) {
-        if video.id != video.quality as u64 || audio.is_some() {
+        StreamTopology::Dash
+    } else if let Some(first) = durls.first() {
+        if direct_representation(part, info, first).as_ref() != Some(video)
+            || (for_transfer && audio.is_some())
+        {
             return Err(CoreError::new(
                 ErrorCode::RepresentationChanged,
                 "selected direct stream changed",
@@ -1880,19 +1921,23 @@ fn parse_locators(
             )?;
             out.push(resolved);
         }
+        if durls.len() > 1 {
+            StreamTopology::Sequential
+        } else {
+            StreamTopology::Direct
+        }
+    } else if videos.is_empty() {
+        return Err(CoreError::new(
+            ErrorCode::Unavailable,
+            "no downloadable stream locator",
+        ));
     } else {
         return Err(CoreError::new(
             ErrorCode::RepresentationChanged,
             "selected stream is no longer available",
         ));
-    }
-    if out.is_empty() {
-        return Err(CoreError::new(
-            ErrorCode::Unavailable,
-            "no downloadable stream locator",
-        ));
-    }
-    Ok(out)
+    };
+    Ok((topology, out))
 }
 fn append_stream_locators(
     out: &mut Vec<ResolvedLocator>,
@@ -1901,30 +1946,33 @@ fn append_stream_locators(
     key: &RepresentationKey,
     for_transfer: bool,
 ) -> Result<()> {
-    let urls = stream.get("segments").and_then(Value::as_array);
-    if let Some(urls) = urls {
-        for (i, segment) in urls.iter().enumerate() {
-            let url = stream_url(segment)?.ok_or_else(|| invalid("DASH segment URL missing"))?;
-            let resolved = locator(
-                url,
-                part,
-                key,
-                segment.get("size").and_then(Value::as_u64),
-                stream_duration_ms(segment),
-                i as u32,
-            )?;
-            out.push(resolved);
-        }
-    } else {
-        let url = stream_url(stream)?.ok_or_else(|| invalid("DASH stream URL missing"))?;
+    let segments = dash_segments(stream);
+    let streams = segments.unwrap_or_else(|| std::slice::from_ref(stream));
+    if streams.is_empty() {
+        return Err(invalid("DASH stream has no segments"));
+    }
+    for (i, stream) in streams.iter().enumerate() {
+        let url = stream_url(stream)?.ok_or_else(|| {
+            invalid(if segments.is_some() {
+                "DASH segment URL missing"
+            } else {
+                "DASH stream URL missing"
+            })
+        })?;
         // Whole-track DASH sizes aid transfer without changing the persisted plan identity.
-        let size = if for_transfer {
+        let size = if for_transfer || segments.is_some() {
             stream.get("size").and_then(Value::as_u64)
         } else {
             None
         };
-        let resolved = locator(url, part, key, size, stream_duration_ms(stream), 0)?;
-        out.push(resolved);
+        out.push(locator(
+            url,
+            part,
+            key,
+            size,
+            stream_duration_ms(stream),
+            i as u32,
+        )?);
     }
     Ok(())
 }
@@ -2027,15 +2075,6 @@ fn stream_url(v: &Value) -> Result<Option<Url>> {
         None => Ok(None),
     }
 }
-fn stream_url_present(v: &Value) -> bool {
-    ["baseUrl", "base_url", "url", "backupUrl", "backup_url"]
-        .iter()
-        .any(|key| match v.get(*key) {
-            Some(Value::String(_)) => true,
-            Some(Value::Array(values)) => values.iter().any(Value::is_string),
-            _ => false,
-        })
-}
 fn parse_stream_candidate(candidate: &str) -> std::result::Result<Url, &'static str> {
     let url = Url::parse(candidate).map_err(|_| "stream URL malformed")?;
     if allowed_stream_url(&url) {
@@ -2076,47 +2115,40 @@ impl QualityCatalog {
                 "selection does not match quality catalog",
             ));
         }
-        let video = select_video(
-            self,
-            selection.quality,
-            selection.video_representation,
-            selection.codec.as_deref(),
-            selection.dynamic_range.as_deref(),
-        )?
-        .clone();
+        let video = select_video(self, selection)?.clone();
         let audio = select_audio(self, selection.audio_representation)?;
+        if selection.audio_representation.is_some() && audio.is_none() {
+            return Err(requested_audio_unavailable());
+        }
         Ok((video, audio))
     }
 }
 
 fn select_video<'a>(
     catalog: &'a QualityCatalog,
-    quality: Option<u32>,
-    representation: Option<u64>,
-    codec: Option<&str>,
-    dynamic_range: Option<&str>,
+    selection: &DownloadSelection,
 ) -> Result<&'a RepresentationKey> {
     let mut candidates: Vec<&RepresentationKey> = obtainable(catalog)
         .into_iter()
         .filter(|r| !r.audio)
         .collect();
-    if let Some(q) = quality {
+    if let Some(q) = selection.quality {
         candidates.retain(|r| r.quality == q);
     }
-    if let Some(id) = representation {
+    if let Some(id) = selection.video_representation {
         candidates.retain(|r| r.id == id);
     }
-    if let Some(codec) = codec {
+    if let Some(codec) = selection.codec.as_deref() {
         candidates.retain(|r| r.codec.eq_ignore_ascii_case(codec));
     }
-    if let Some(range) = dynamic_range {
+    if let Some(range) = selection.dynamic_range.as_deref() {
         candidates.retain(|r| {
             r.dynamic_range
                 .as_deref()
                 .is_some_and(|x| x.eq_ignore_ascii_case(range))
         });
     }
-    if representation.is_some() && candidates.len() > 1 {
+    if selection.video_representation.is_some() && candidates.len() > 1 {
         return Err(CoreError::new(
             ErrorCode::InvalidInput,
             "video representation identifier is ambiguous; select codec and dynamic range",
@@ -2155,35 +2187,43 @@ fn select_audio(
     catalog: &QualityCatalog,
     representation: Option<u64>,
 ) -> Result<Option<RepresentationKey>> {
-    let mut candidates: Vec<&RepresentationKey> = obtainable(catalog)
-        .into_iter()
-        .filter(|r| r.audio)
-        .collect();
+    preferred_audio(
+        catalog.representations.iter().filter(|r| r.audio),
+        representation,
+    )
+    .map(|audio| audio.cloned())
+}
+
+fn requested_audio_unavailable() -> CoreError {
+    CoreError::new(
+        ErrorCode::Unavailable,
+        "requested audio representation unavailable",
+    )
+}
+
+fn preferred_audio<T: Borrow<RepresentationKey>>(
+    candidates: impl Iterator<Item = T>,
+    representation: Option<u64>,
+) -> Result<Option<T>> {
     if let Some(id) = representation {
-        candidates.retain(|r| r.id == id);
+        let mut matches = candidates.filter(|r| r.borrow().id == id);
+        let selected = matches.next();
+        if matches.next().is_some() {
+            return Err(CoreError::new(
+                ErrorCode::InvalidInput,
+                "audio representation identifier is ambiguous",
+            ));
+        }
+        return Ok(selected);
     }
-    if representation.is_some() && candidates.is_empty() {
-        return Err(CoreError::new(
-            ErrorCode::Unavailable,
-            "requested audio representation unavailable",
-        ));
-    }
-    if representation.is_some() && candidates.len() > 1 {
-        return Err(CoreError::new(
-            ErrorCode::InvalidInput,
-            "audio representation identifier is ambiguous",
-        ));
-    }
-    Ok(candidates
-        .into_iter()
-        .max_by_key(|r| {
-            (
-                r.bandwidth,
-                r.sample_rate.unwrap_or(0),
-                r.channels.unwrap_or(0),
-            )
-        })
-        .cloned())
+    Ok(candidates.max_by_key(|r| {
+        let r = r.borrow();
+        (
+            r.bandwidth,
+            r.sample_rate.unwrap_or(0),
+            r.channels.unwrap_or(0),
+        )
+    }))
 }
 
 pub(crate) fn plan_fingerprint(p: &StreamPlan) -> Result<String> {
@@ -2311,14 +2351,6 @@ fn truthy(v: Option<&Value>) -> bool {
         x.as_bool()
             .unwrap_or_else(|| x.as_i64().is_some_and(|n| n != 0))
     })
-}
-fn raw_durl_count(raw: &Value) -> usize {
-    let play = play_info(raw);
-    play.get("video_info")
-        .unwrap_or(play)
-        .get("durl")
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len)
 }
 fn response_error(v: &Value, op: &'static str) -> CoreError {
     if has_voucher(v) {

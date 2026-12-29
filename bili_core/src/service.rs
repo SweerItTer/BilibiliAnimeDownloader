@@ -1750,6 +1750,14 @@ impl Worker {
                 }
                 return Ok(());
             }
+            if plan.topology == StreamTopology::Dash
+                && paths.len() != 1 + usize::from(plan.audio.is_some())
+            {
+                return Err(CoreError::new(
+                    ErrorCode::RepresentationChanged,
+                    "DASH resource count does not match selected streams",
+                ));
+            }
             self.phase(JobPhase::Downloaded).await?;
             (paths, plan.topology, plan.destination.clone())
         };
@@ -2042,7 +2050,7 @@ impl Worker {
                     path: None,
                     error: Some(error),
                     omissions: 0,
-                }]
+                }];
             }
         };
         crate::sidecar::download(
@@ -2367,13 +2375,17 @@ mod lifecycle_tests {
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn retry_remuxes_complete_downloads_without_contacting_the_api() {
-        retry_complete_download(false).await;
+        retry_complete_download(StreamTopology::Direct, false).await;
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn missing_sidecar_account_preserves_a_successfully_remuxed_video() {
-        retry_complete_download(true).await;
+        retry_complete_download(StreamTopology::Direct, true).await;
     }
-    async fn retry_complete_download(with_sidecars: bool) {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn retry_remuxes_retained_video_only_dash() {
+        retry_complete_download(StreamTopology::Dash, false).await;
+    }
+    async fn retry_complete_download(topology: StreamTopology, with_sidecars: bool) {
         let root = tempfile::tempdir().unwrap();
         let mut config = CoreConfig::new(root.path().join("state"), root.path().join("out"));
         // An unrelated replay entry makes any attempted API contact fail offline.
@@ -2389,9 +2401,15 @@ mod lifecycle_tests {
             .unwrap_or_else(|| {
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/media-fixtures")
             });
-        let source = corpus.join("h264-aac.mp4");
+        let video_only_dash = topology == StreamTopology::Dash;
+        let source = corpus.join(if video_only_dash {
+            "dash-video-1.mp4"
+        } else {
+            "h264-aac.mp4"
+        });
         let destination = root.path().join("recovered.mp4");
         let mut plan = offline_plan(destination.clone());
+        plan.topology = topology;
         plan.video.width = Some(64);
         plan.video.height = Some(64);
         plan.video.fps = Some(Rational {
@@ -2403,11 +2421,16 @@ mod lifecycle_tests {
         plan.context.as_mut().unwrap().profile_id = Some("removed-session-profile".into());
         plan.fingerprint = crate::api::plan_fingerprint(&plan).unwrap();
         let mut record = JobRecord::planned(JobId::new(), plan.clone());
-        record.snapshot.phase = JobPhase::NeedsAttention;
-        record.snapshot.error = Some(CoreError::new(
-            ErrorCode::RepresentationChanged,
-            "selected representation verification",
-        ));
+        if video_only_dash {
+            record.snapshot.phase = JobPhase::Failed;
+            record.snapshot.error = Some(CoreError::new(ErrorCode::Remux, "packet-copy remux"));
+        } else {
+            record.snapshot.phase = JobPhase::NeedsAttention;
+            record.snapshot.error = Some(CoreError::new(
+                ErrorCode::RepresentationChanged,
+                "selected representation verification",
+            ));
+        }
         let journal = Journal::open(&config.state_dir, StateMode::ReadWrite).unwrap();
         let input = journal
             .owned_file(record.snapshot.id, "resource-0.media")
@@ -2463,13 +2486,12 @@ mod lifecycle_tests {
             completed.error
         );
         if with_sidecars {
-            assert!(completed.components.iter().any(|component| component
-                .error
-                .as_ref()
-                .is_some_and(|error| {
+            assert!(completed.components.iter().any(|component| {
+                component.error.as_ref().is_some_and(|error| {
                     error.code == ErrorCode::LoginRequired
                         && error.operation == "selected credential profile unavailable"
-                })));
+                })
+            }));
         }
         assert_eq!(completed.downloaded, size);
         assert_eq!(completed.total, Some(size));
@@ -2486,6 +2508,25 @@ mod lifecycle_tests {
             .unwrap()
             .1;
         assert!(recovered[0].completion.as_ref().unwrap().promoted);
+        if video_only_dash {
+            let probe = crate::remux::probe(&destination).unwrap();
+            let [stream] = probe.streams.as_slice() else {
+                panic!("expected one H.264 video stream, got {:?}", probe.streams);
+            };
+            assert_eq!(
+                (stream.media_type.as_str(), stream.codec.as_str()),
+                ("Video", "H264")
+            );
+            assert_eq!((stream.width, stream.height), (Some(64), Some(64)));
+            assert!(probe.duration_us.is_some_and(|duration| duration > 0));
+
+            let mut audio = plan.video.clone();
+            audio.audio = true;
+            audio.codec = "mp4a.40.2".into();
+            plan.audio = Some(audio);
+            let error = crate::remux::validate_plan(&probe, &plan).unwrap_err();
+            assert_eq!(error.code, ErrorCode::RepresentationChanged);
+        }
     }
     #[tokio::test]
     async fn a_batch_cannot_change_the_rate_of_previously_admitted_jobs() {

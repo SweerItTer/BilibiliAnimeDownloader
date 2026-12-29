@@ -125,10 +125,15 @@ async fn real_core_replay_retains_parts_and_strict_obtainable_quality() {
             season.clone(),
         ));
         for quality in [127, 120, 80, 64] {
+            let body = match (full_hd, quality) {
+                (_, 120) => json!({"code":0,"result":{}}),
+                (true, 64) => json!({"code":0,"result":{"dash":{"video":[]},"durl":[]}}),
+                _ => playurl(full_hd),
+            };
             responses.push(entry(
                 "/pgc/player/web/v2/playurl",
                 json!({"ep_id":episode.to_string(),"qn":quality.to_string(),"fnval":"12240","fourk":"1"}),
-                playurl(full_hd),
+                body,
             ));
         }
     }
@@ -176,6 +181,16 @@ async fn real_core_replay_retains_parts_and_strict_obtainable_quality() {
     assert!(second
         .select(&selection(item.parts[1].reference.clone(), Some(80)))
         .is_err());
+    let plan = core
+        .plan_in_directory(
+            selection(item.parts[0].reference.clone(), Some(64)),
+            DownloadContext::default(),
+            root.path().join("absolute-output"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(plan.code, ErrorCode::Unavailable);
+    assert_eq!(plan.operation, "no downloadable stream locator");
     let plan = core
         .plan(selection(item.parts[0].reference.clone(), Some(80)))
         .await

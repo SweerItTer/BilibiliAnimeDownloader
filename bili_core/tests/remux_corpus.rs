@@ -585,6 +585,30 @@ fn dash_packet_copy_preserves_concrete_stream_profiles_timing_and_payloads() {
 }
 
 #[test]
+fn dash_video_only_packet_copy_preserves_the_video_without_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("视频.media");
+    std::fs::copy(corpus().join("dash-video-1.mp4"), &input).expect("copy synthetic DASH video");
+    let output = dir.path().join("完成.mp4");
+    let source = remux::probe(&input).expect("probe DASH video input");
+
+    let result = remux::remux(
+        std::slice::from_ref(&input),
+        StreamTopology::Dash,
+        &output,
+        &CancellationToken::new(),
+    )
+    .expect("video-only DASH packet-copy remux");
+
+    assert_eq!(result.format.as_deref(), Some("mov"));
+    assert_codecs(&result, &["h264"]);
+    assert_video(&result, "h264");
+    assert_stream_properties_preserved(&source, &result, true);
+    assert_duration(result.duration_us, source.duration_us.unwrap());
+    assert_packet_copy(&[&input], &output);
+}
+
+#[test]
 fn single_file_and_legacy_flv_remux_retain_codec_profiles_and_packets() {
     let root = corpus();
     let out_dir = tempfile::tempdir().unwrap();
