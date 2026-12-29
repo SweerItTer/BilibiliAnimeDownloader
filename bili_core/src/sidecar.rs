@@ -834,10 +834,12 @@ fn cues_to_ass(cues: &[SubtitleCue]) -> String {
 
 const MAX_DANMAKU_SEGMENTS: u64 = 100_000;
 const MAX_DANMAKU_BYTES: usize = 128 * 1024 * 1024;
+type DanmakuLoad = Result<Vec<DanmakuComment>, (CoreError, u64)>;
+
 async fn download_danmaku(
     part: &PartRef,
     basename: &Path,
-    load: impl Future<Output = Result<Vec<DanmakuComment>, ComponentResult>>,
+    load: impl Future<Output = DanmakuLoad>,
     cancel: &CancellationToken,
     state_dir: &Path,
 ) -> ComponentResult {
@@ -860,7 +862,14 @@ async fn download_danmaku(
     }
     let comments = match load.await {
         Ok(comments) => comments,
-        Err(error) => return error,
+        Err((error, omissions)) => {
+            return ComponentResult {
+                name: "danmaku".into(),
+                path: None,
+                error: Some(error),
+                omissions,
+            };
+        }
     };
     let estimate = comments.iter().fold(0usize, |total, comment| {
         total
@@ -888,34 +897,19 @@ async fn collect_danmaku(
     client: &Client,
     jar: &Arc<RwLock<CredentialJar>>,
     cancel: &CancellationToken,
-) -> Result<Vec<DanmakuComment>, ComponentResult> {
-    let data = match binary(client, jar, dm_url("/x/v2/dm/web/view", part), cancel).await {
-        Ok(data) => data,
-        Err(error) => {
-            return Err(ComponentResult {
-                name: "danmaku".into(),
-                path: None,
-                error: Some(error),
-                omissions: 0,
-            });
-        }
-    };
-    let (segment_duration_ms, segment_count) = match decode_view(&data) {
-        Ok(value) => value,
-        Err(()) => {
-            return Err(failed(
-                "danmaku",
-                ErrorCode::Corruption,
-                "danmaku view payload",
-                0,
-            ));
-        }
-    };
+) -> DanmakuLoad {
+    let data = binary(client, jar, dm_url("/x/v2/dm/web/view", part), cancel)
+        .await
+        .map_err(|error| (error, 0))?;
+    let (segment_duration_ms, segment_count) = decode_view(&data).map_err(|()| {
+        (
+            CoreError::new(ErrorCode::Corruption, "danmaku view payload"),
+            0,
+        )
+    })?;
     if segment_duration_ms == 0 || segment_count > MAX_DANMAKU_SEGMENTS {
-        return Err(failed(
-            "danmaku",
-            ErrorCode::Corruption,
-            "danmaku segment limit",
+        return Err((
+            CoreError::new(ErrorCode::Corruption, "danmaku segment limit"),
             0,
         ));
     }
@@ -925,12 +919,7 @@ async fn collect_danmaku(
     let mut total_bytes = 0usize;
     for segment in 1..=segment_count {
         if cancel.is_cancelled() {
-            return Err(failed(
-                "danmaku",
-                ErrorCode::Cancelled,
-                "sidecar cancelled",
-                0,
-            ));
+            return Err((CoreError::new(ErrorCode::Cancelled, "sidecar cancelled"), 0));
         }
         let mut url = dm_url("/x/v2/dm/web/seg.so", part);
         url.query_pairs_mut()
@@ -939,10 +928,8 @@ async fn collect_danmaku(
             Ok(bytes) => {
                 total_bytes = total_bytes.saturating_add(bytes.len());
                 if total_bytes > MAX_DANMAKU_BYTES {
-                    return Err(failed(
-                        "danmaku",
-                        ErrorCode::Corruption,
-                        "danmaku aggregate size limit",
+                    return Err((
+                        CoreError::new(ErrorCode::Corruption, "danmaku aggregate size limit"),
                         0,
                     ));
                 }
@@ -951,14 +938,7 @@ async fn collect_danmaku(
                     Err(_) => malformed += 1,
                 }
             }
-            Err(error) if error.code == ErrorCode::Cancelled => {
-                return Err(ComponentResult {
-                    name: "danmaku".into(),
-                    path: None,
-                    error: Some(error),
-                    omissions: 0,
-                });
-            }
+            Err(error) if error.code == ErrorCode::Cancelled => return Err((error, 0)),
             Err(_) => missing += 1,
         }
     }
@@ -968,7 +948,7 @@ async fn collect_danmaku(
         } else {
             (ErrorCode::Transport, "danmaku segments missing")
         };
-        return Err(failed("danmaku", code, label, missing + malformed));
+        return Err((CoreError::new(code, label), missing + malformed));
     }
     Ok(comments)
 }
